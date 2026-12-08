@@ -1,0 +1,6 @@
+node_modules/
+*.log
+.DS_Store
+coverage/
+mods/file-enhance-md/jsconfig.json
+mods/file-enhance-md/*.d.ts

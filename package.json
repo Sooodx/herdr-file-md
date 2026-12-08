@@ -1,0 +1,14 @@
+{
+  "name": "file-enhance-md",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:mermaid": "node scripts/build-mermaid.js",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "beautiful-mermaid": "1.1.3",
+    "esbuild": "0.28.2"
+  }
+}
