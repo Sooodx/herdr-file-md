@@ -1,5 +1,7 @@
 # File Enhance MD (`file-enhance-md`)
 
+English | [简体中文](README.zh-CN.md)
+
 A read-only enhanced **Files** panel mod for [Herdr](https://herdr.dev) that adds rich Markdown preview, offline inline Mermaid diagrams, a floating draggable/resizable diagram window, workspace-wide file filtering, and one-click terminal references.
 
 ![File Enhance MD](preview.png)
