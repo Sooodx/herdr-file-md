@@ -3,10 +3,9 @@ import { EditorState, InputState, h_flex, v_flex } from 'gpui-base';
 import { checking, props, settings, theme, window } from 'herdr';
 import { FileSession } from './core/session.js';
 import { arrowDirection, LIGHTBOX_HEADER, LightboxSession } from './core/lightbox.js';
-import { imagePreview } from './core/raster.js';
 import { dispatchReference } from './core/reference.js';
 import { appViewport, dismissOverlay, hostScope, imageBackdrop, loadLightboxWindowSize, loadPreviewZoom,
-  saveLightboxWindowSize, savePreviewZoom, sharedDiagramAssets, sharedRasterCache, showOverlay } from './host.js';
+  saveLightboxWindowSize, savePreviewZoom, sharedDiagramAssets, sharedImageAssets, showOverlay } from './host.js';
 import { backdropButton, button, label, lightboxCanvas, lightboxResizeHandles, navigationButtons, panel } from './ui.js';
 
 export default class FileEnhanceMarkdown extends View {
@@ -17,7 +16,7 @@ export default class FileEnhanceMarkdown extends View {
       this.diagramInputScale = settings().zoom || 1;
       this.lightbox = new LightboxSession(this.options, {
         assets: sharedDiagramAssets(),
-        cache: sharedRasterCache(),
+        images: sharedImageAssets(),
         savedSize: loadLightboxWindowSize(),
         viewport: appViewport(this.diagramInputScale),
       });
@@ -29,7 +28,7 @@ export default class FileEnhanceMarkdown extends View {
       }
       return;
     }
-    this.session = new FileSession(loadPreviewZoom(), sharedDiagramAssets(), sharedRasterCache());
+    this.session = new FileSession(loadPreviewZoom(), sharedDiagramAssets(), sharedImageAssets());
     this.imageFocus = cx.focus_handle();
     this.rasterViewport = { width: 340, height: 280 };
     this.width = 340;
@@ -38,7 +37,7 @@ export default class FileEnhanceMarkdown extends View {
     this.input.on('blur', (_e, cx) => { this.filterFocused = false; cx.notify(); });
     this.input.on('change', (_e, cx) => {
       const value = this.input.value();
-      if (!value && this.session.context?.query) this.clearFilter(cx);
+      if (!value && this.session.browser().query) this.clearFilter(cx);
       else { this.session.setFilter(value, hostScope(cx)); cx.notify(); }
     });
     if (checking()) return;
@@ -125,8 +124,7 @@ export default class FileEnhanceMarkdown extends View {
   }
 
   setRasterZoom(cx, action, amount) {
-    const f = this.session.file, asset = f?.content?.image;
-    if (asset && f.rasterZoom?.change(action, asset, this.rasterViewport, amount)) cx.notify();
+    if (this.session.zoomImage(action, this.rasterViewport, amount)) cx.notify();
   }
 
   setPreviewZoom(cx, action, amount) {
@@ -158,7 +156,7 @@ export default class FileEnhanceMarkdown extends View {
     else {
       this.input.blur();
       this.session.open(row.path, host);
-      if (imagePreview(this.session.file)) this.imageFocus.focus();
+      if (this.session.activeFile()?.isImage) this.imageFocus.focus();
     }
     cx.notify();
   }
@@ -176,17 +174,17 @@ export default class FileEnhanceMarkdown extends View {
     this.popup = null;
     this.editor?.blur();
     this.session.toggleView(this.host(cx));
-    if (imagePreview(this.session.file)) this.imageFocus.focus();
+    if (this.session.activeFile()?.isImage) this.imageFocus.focus();
     cx.notify();
   }
 
   editorRange() {
-    const f = this.session.file;
-    return f?.mode === 'source' && this.editorFor === f && this.editorContent === f.content ? this.editor?.selected_range() : null;
+    const file = this.session.activeFile();
+    return file?.editor && this.editorFor === file.id && this.editorContent === file.editor ? this.editor?.selected_range() : null;
   }
 
   syncEditor(cx, t) {
-    const f = this.session.file, content = f?.mode === 'source' && f.content?.text != null ? f.content : null;
+    const file = this.session.activeFile(), fileId = file?.id, content = file?.editor ?? null;
     const syntax = { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4,
       type: t.ansi3, number: t.ansi1, constant: t.ansi6 };
     const font = settings(), style = JSON.stringify([syntax, font.font_family, font.font_size]);
@@ -196,18 +194,19 @@ export default class FileEnhanceMarkdown extends View {
     cx.spawn(async cx => {
       await cx.sleep(1);
       this.editorJob = false;
-      if (f !== this.session.file || (content && (f.content !== content || f.mode !== 'source'))) { cx.notify(); return; }
-      if (content && this.editorFor === f && this.editor && style === this.editorStyle) {
-        this.editor.set_value(content.editorText);
+      const active = this.session.activeFile();
+      if (active?.id !== fileId || (content && active?.editor !== content)) { cx.notify(); return; }
+      if (content && this.editorFor === fileId && this.editor && style === this.editorStyle) {
+        this.editor.set_value(content.value);
       } else {
         const range = this.editorRange();
         this.editor?.release();
-        this.editor = content ? EditorState.new({ value: content.editorText, language: content.syntax,
-          readonly: true, soft_wrap: f.markdown, syntax, font_family: font.font_family, font_size: font.font_size }) : null;
+        this.editor = content ? EditorState.new({ value: content.value, language: content.syntax,
+          readonly: true, soft_wrap: file.isMarkdown, syntax, font_family: font.font_family, font_size: font.font_size }) : null;
         if (range && this.editor) this.editor.set_selected_range(range);
       }
       this.editorContent = content;
-      this.editorFor = f;
+      this.editorFor = fileId;
       this.editorStyle = style;
       this.codeFont = font.font_family;
       this.codeSize = font.font_size;
@@ -215,37 +214,39 @@ export default class FileEnhanceMarkdown extends View {
     });
   }
 
-  trackSelection(body, file) {
+  trackSelection(body, fileId) {
     const settle = cx => cx.spawn(async cx => {
       await cx.sleep(1); // Let native TextView/Editor deliver the final pointer selection.
-      if (this.session.file !== file || this.dragFile !== file) return;
+      const file = this.session.activeFile();
+      if (file?.id !== fileId || this.dragFile !== fileId) return;
       this.dragFile = null;
       const host = hostScope(cx);
       if (file.mode === 'source') this.session.selectSource(this.editorRange(), host);
-      this.session.holdSelection(false, host);
+      this.session.holdSelection(false, host, fileId);
     });
     body.on_mouse_down('left', (_e, cx) => {
-      this.dragFile = file;
-      this.session.holdSelection(true, hostScope(cx));
+      this.dragFile = fileId;
+      this.session.holdSelection(true, hostScope(cx), fileId);
     }).on_mouse_move((e, cx) => {
-      if (e.pressed_button === 'left' && this.dragFile !== file) {
-        this.dragFile = file;
-        this.session.holdSelection(true, this.host(cx));
+      if (e.pressed_button === 'left' && this.dragFile !== fileId) {
+        this.dragFile = fileId;
+        this.session.holdSelection(true, this.host(cx), fileId);
       }
     }).on_window_mouse_up('left', (_e, cx) => {
-      if (this.dragFile === file) settle(cx);
+      if (this.dragFile === fileId) settle(cx);
     }).on_window_mouse_move((e, cx) => {
-      if (this.dragFile === file && e.pressed_button !== 'left') settle(cx);
+      if (this.dragFile === fileId && e.pressed_button !== 'left') settle(cx);
     });
   }
 
-  previewSelection(file, block, selected, cx) {
+  previewSelection(fileId, block, selected, cx) {
     const event = {};
     this.selectionEvents ??= new WeakMap();
     this.selectionEvents.set(block, event);
     const update = cx => {
-      if (this.selectionEvents.get(block) !== event || this.session.file !== file || file.mode !== 'preview') return;
-      const popup = this.session.selectPreview(file, block, selected, hostScope(cx));
+      const file = this.session.activeFile();
+      if (this.selectionEvents.get(block) !== event || file?.id !== fileId || file.mode !== 'preview') return;
+      const popup = this.session.selectPreview(fileId, block, selected, hostScope(cx));
       if (!selected && this.popupBlock !== block) return;
       dismissOverlay(this.popup);
       this.popupBlock = popup ? block : null;
@@ -262,24 +263,24 @@ export default class FileEnhanceMarkdown extends View {
 
   send(cx, action, block) {
     const host = hostScope(cx);
-    if (!block && this.session.file?.mode === 'source') this.session.selectSource(this.editorRange(), host);
+    if (!block && this.session.activeFile()?.mode === 'source') this.session.selectSource(this.editorRange(), host);
     this.session.dispatch(host, action, this.session.reference(block));
   }
 
   zoom(block) {
-    showOverlay('window', { overlayMode: 'lightbox', source: block.source, path: this.session.file.path,
-      startLine: block.startLine, endLine: block.endLine, previewAsset: this.session.lightboxSeed(block) });
-  }
-
-  openInlineImage(file, block, cx) {
-    const options = this.session.inlineViewer(file, block, this.host(cx));
+    const options = this.session.diagramViewer(block);
     if (options) showOverlay('window', options);
   }
 
-  openImageViewer(file, cx) {
+  openInlineImage(fileId, block, cx) {
+    const options = this.session.inlineViewer(fileId, block, this.host(cx));
+    if (options) showOverlay('window', options);
+  }
+
+  openImageViewer(fileId, cx) {
     const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const link = this.session.linkImageViewer(token, file, this.host(cx));
-    if (link) showOverlay('window', { overlayMode: 'lightbox', path: file.path, imageAsset: file.content.image, imageNavigation: link });
+    const options = this.session.imageViewer(token, fileId, this.host(cx));
+    if (options) showOverlay('window', options);
   }
 
   stepImage(direction, cx) {
@@ -294,7 +295,7 @@ export default class FileEnhanceMarkdown extends View {
   imageKey(event, cx) {
     const direction = arrowDirection(event.key), m = event.modifiers;
     if (!direction || m.control || m.alt || m.shift || m.platform || this.filterFocused ||
-        !this.imageFocus.is_focused() || !imagePreview(this.session.file)) return;
+        !this.imageFocus.is_focused() || !this.session.activeFile()?.isImage) return;
     cx.stop_propagation();
     this.stepImage(direction, cx);
   }

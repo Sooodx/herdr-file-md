@@ -22,22 +22,32 @@ export function compareNames(a, b) {
 
 const directoryScript = 'n=0; for p in "$2"/* "$2"/.[!.]* "$2"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$1" = bounded ] && [ "$n" -gt 500 ] && break; done; test -d "$2"';
 const psPrefix = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ErrorActionPreference = "Stop"; ';
-const psLiteral = path => `'${path.replace(/['‘’‚‛]/g, '$&$&')}'`;
+/** @param {string} path */
+export const psLiteral = path => `'${path.replace(/['‘’‚‛]/g, '$&$&')}'`;
 const psChildren = 'Get-ChildItem -LiteralPath $p -Force';
 const psIsDir = '($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0]))))))';
 
-async function onPlatform(host, context, unix, windows) {
-  if (!context.on && host.nativeWindows()) return windows();
+/**
+ * @template T
+ * @param {{ nativeWindows: () => boolean }} host
+ * @param {string | null | undefined} on
+ * @param {() => Promise<T>} unix
+ * @param {() => Promise<T>} windows
+ * @param {'shell' | 'workspace'} [fallback]
+ */
+export async function onPlatform(host, on, unix, windows, fallback = 'workspace') {
+  if (!on && host.nativeWindows()) return windows();
   try { return await unix(); }
   catch (error) {
-    if (context.on && /cannot start (?:sh|find): program not found/i.test(String(error))) return windows();
+    const programs = fallback === 'shell' ? 'sh' : '(?:sh|find)';
+    if (on && new RegExp(`cannot start ${programs}: program not found`, 'i').test(String(error))) return windows();
     throw error;
   }
 }
 
 export async function listDirectory(host, context, path, all = false) {
   const { cwd, on } = context, absolute = path ? under(cwd, path) : cwd;
-  return onPlatform(host, context, async () => {
+  return onPlatform(host, on, async () => {
     const r = await host.exec('sh', ['-c', directoryScript, 'files', all ? 'all' : 'bounded', absolute], { on });
     if (r.code !== 0) throw new Error(r.stderr || 'Cannot list this folder');
     const fields = r.stdout.split('\0'), out = [];
@@ -62,7 +72,7 @@ export async function searchIndex(host, context) {
   const fields = r => r.stdout.split('\0');
   let paths;
   if (git?.code === 0) paths = fields(git);
-  else paths = await onPlatform(host, context, async () => {
+  else paths = await onPlatform(host, on, async () => {
     const prune = ignored.flatMap((name, i) => [...(i ? ['-o'] : []), '-name', name]);
     const r = await host.exec('find', ['.', '(', '-type', 'd', '(', ...prune, ')', ')', '-prune', '-o', '!', '-type', 'd', '-print0'], opts);
     if (r.code !== 0 && !r.stdout) throw new Error(r.stderr || 'Cannot search this folder');

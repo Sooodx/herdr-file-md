@@ -1,14 +1,13 @@
 import { Buffer } from 'buffer';
-import { createHash } from 'crypto';
 import { mkdir, readdir, readFile, unlink, writeFile } from 'fs/promises';
-import { rasterCacheDir } from './core/raster-cache.js';
+import { imageCacheDir } from './core/image-assets.js';
+import { onPlatform, psLiteral } from './core/workspace.js';
 
 // Subsecond mtime catches same-size edits; inode/ctime also catch replacements
 // or copies that preserve the old mtime. Keep the stamp opaque to the core.
 const statScript = `[ -f "$1" ] || { [ -e "$1" ] && exit 4; exit 3; };
   LC_ALL=C stat -Lc '%s %i %y %z' -- "$1" 2>/dev/null || LC_ALL=C stat -Lf '%z %i %.9Fm %.9Fc' "$1"`;
 const MiB = 1024 ** 2;
-const psLiteral = path => `'${path.replace(/['‘’‚‛]/g, '$&$&')}'`;
 
 // Inline Markdown links are workspace-scoped. Check the physical parent and
 // final filename before stat AND each binary read, including on remote hosts.
@@ -33,23 +32,21 @@ const scopedWindows = `$base=[IO.Path]::GetFullPath($root).TrimEnd([char[]]'\\/'
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 6 };
   }; `;
 
-export function rasterHost({ appHome, checking, exec, nativeWindows }) {
+export function imageHost({ appHome, checking, exec, nativeWindows }) {
   const live = () => { if (checking()) throw new Error('Image I/O is disabled during check'); };
-  const dir = () => `${appHome()}/${rasterCacheDir}`;
+  const dir = () => `${appHome()}/${imageCacheDir}`;
   async function run(path, on, unix, ps, root) {
     live();
-    const scope = root ? `$root=${psLiteral(root)}; ${scopedWindows}` : '';
-    const windows = () => exec('powershell', ['-NoProfile', '-NonInteractive', '-Command',
-      `$ErrorActionPreference='Stop'; $p=${psLiteral(path)}; ${scope}${ps}`], { on });
-    if (!on && nativeWindows()) return windows();
-    try { return await exec('sh', ['-c', root ? scopedUnix + unix : unix, 'image-preview', path, ...(root ? [root] : [])], { on }); }
-    catch (error) {
-      if (on && /cannot start sh: program not found/i.test(String(error))) return windows();
-      throw error;
-    }
+    return onPlatform({ nativeWindows }, on,
+      () => exec('sh', ['-c', root ? scopedUnix + unix : unix, 'image-preview', path, ...(root ? [root] : [])], { on }),
+      () => {
+        const scope = root ? `$root=${psLiteral(root)}; ${scopedWindows}` : '';
+        return exec('powershell', ['-NoProfile', '-NonInteractive', '-Command',
+          `$ErrorActionPreference='Stop'; $p=${psLiteral(path)}; ${scope}${ps}`], { on });
+      }, 'shell');
   }
   return {
-    rasterStat: async (path, on, root) => {
+    stat: async (path, on, root) => {
       const r = await run(path, on, statScript, `if (-not (Test-Path -LiteralPath $p)) { exit 3 }; $f=Get-Item -LiteralPath $p; if ($f.PSIsContainer) { exit 4 }; [Console]::Write(('{0} {1} {2}' -f $f.Length,$f.LastWriteTimeUtc.Ticks,$f.CreationTimeUtc.Ticks))`, root);
       if (r.code === 3) return null;
       if (root && r.code === 6) return { blocked: true, error: 'Image link is outside the workspace or cannot be safely resolved' };
@@ -57,8 +54,8 @@ export function rasterHost({ appHome, checking, exec, nativeWindows }) {
       if (r.code || !fields) throw new Error('Cannot stat image');
       return { size: Number(fields[1]), stamp: fields[2] };
     },
-    readLocalRaster: async path => { live(); return readFile(path); },
-    readRasterChunk: async (path, on, offset, blocks, root) => {
+    readLocal: async path => { live(); return readFile(path); },
+    readChunk: async (path, on, offset, blocks, root) => {
       // sh's first positional argument is the path, even for paths with spaces
       // or shell metacharacters. Compute the rest from bounded numeric inputs.
       const unix = `dd if="$1" bs=${MiB} skip=${offset / MiB} count=${blocks} 2>/dev/null | base64`;
@@ -67,13 +64,14 @@ export function rasterHost({ appHome, checking, exec, nativeWindows }) {
       if (r.code) throw new Error('Cannot read image bytes');
       return Buffer.from(r.stdout, 'base64');
     },
-    hashRaster: bytes => createHash('sha256').update(bytes).digest('hex'),
-    decodeUtf8: bytes => Buffer.from(bytes).toString('utf8'),
-    encodeUtf8: text => Buffer.from(text, 'utf8'),
-    listRasterCache: async () => { live(); await mkdir(dir(), { recursive: true }); return readdir(dir()); },
-    hasRasterCache: async name => { live(); return (await readdir(dir())).includes(name); },
-    readRasterCache: async name => { live(); return readFile(`${dir()}/${name}`); },
-    writeRasterCache: async (name, bytes) => { live(); await writeFile(`${dir()}/${name}`, bytes); },
-    removeRasterCache: async name => { live(); await unlink(`${dir()}/${name}`); },
+    listCache: async () => { live(); await mkdir(dir(), { recursive: true }); return readdir(dir()); },
+    async hasCache(name) {
+      live();
+      const names = await readdir(dir());
+      return names.includes(name);
+    },
+    readCache: async name => { live(); return readFile(`${dir()}/${name}`); },
+    writeCache: async (name, bytes) => { live(); await writeFile(`${dir()}/${name}`, bytes); },
+    removeCache: async name => { live(); await unlink(`${dir()}/${name}`); },
   };
 }

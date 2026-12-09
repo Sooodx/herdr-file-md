@@ -5,7 +5,6 @@ const extension = path => /\.([^.\/]+)$/.exec(path)?.[1].toLowerCase();
 export const isRaster = path => Object.hasOwn(formats, extension(path));
 export const isSvg = path => extension(path) === 'svg';
 export const isImage = path => isRaster(path) || isSvg(path);
-export const imagePreview = file => file?.mode === 'raster' || file?.mode === 'image';
 export const formatBytes = size => size < 1024 ? `${size} B` : size < 1024 ** 2
   ? `${(size / 1024).toFixed(1)} KiB` : `${(size / 1024 ** 2).toFixed(1)} MiB`;
 

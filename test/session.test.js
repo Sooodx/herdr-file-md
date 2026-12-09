@@ -1,20 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as turn } from 'node:timers/promises';
-import { createHash } from 'node:crypto';
+import { createHash } from 'crypto';
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { tmpdir } from 'node:os';
+import * as nodeModule from 'node:module';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { isImage, isRaster, rasterMetadata } from '../mods/file-enhance-md/core/raster.js';
+import { ImageAssets, isImage, isRaster } from '../mods/file-enhance-md/core/image-assets.js';
 import { FileSession } from '../mods/file-enhance-md/core/session.js';
 import { arrowDirection, LIGHTBOX_HEADER, LightboxSession } from '../mods/file-enhance-md/core/lightbox.js';
 import { imageBackdropPreference } from '../mods/file-enhance-md/core/image-backdrop.js';
+import { storedPreference } from '../mods/file-enhance-md/core/preferences.js';
 import { ViewportZoom } from '../mods/file-enhance-md/core/zoom.js';
 import { parseDocument } from '../mods/file-enhance-md/core/document.js';
 import { inlineImageLayout } from '../mods/file-enhance-md/core/inline-images.js';
-import { rasterHost } from '../mods/file-enhance-md/raster-host.js';
+import { imageHost } from '../mods/file-enhance-md/image-host.js';
+import { listDirectory, searchIndex } from '../mods/file-enhance-md/core/workspace.js';
 import { DiagramAssets, diagramPalette } from '../mods/file-enhance-md/core/diagrams.js';
 import { renderMermaidSVG } from '../mods/file-enhance-md/beautiful-mermaid.js';
 
@@ -30,8 +33,9 @@ function fake({ location = { cwd: '/work', on: null, space: 'local' }, git = tru
   const pending = new Set(), exceptions = [], commands = [], reads = [], writes = [], actions = [], file = new Map(), cache = new Map();
   let time = 1000, palette = dark, active = true, checking = false, terminal = 't9', watch, changeCount = 0;
   const fixtures = { folders: new Map(), paths: [], marks: '', writer: null, list: null };
+  const { adapter: image, ...imageState } = fakeImageIO();
   const h = {
-    scans: new Map(), now: () => time, checking: () => checking, theme: () => palette, dark: () => palette === dark,
+    image, scans: new Map(), now: () => time, checking: () => checking, theme: () => palette, dark: () => palette === dark,
     active: () => active, location: () => location, nativeWindows: () => false, changed: () => changeCount++,
     sleep: () => turn(),
     spawn(fn) {
@@ -73,7 +77,7 @@ function fake({ location = { cwd: '/work', on: null, space: 'local' }, git = tru
     const entry = watch;
     return Object.assign(promise, { cancel: () => { entry.cancelled = true; resolve([]); } });
   };
-  return { h, commands, reads, writes, file, cache, fixtures, actions, get watch() { return watch; }, get changes() { return changeCount; },
+  return { h, ...imageState, commands, reads, writes, file, cache, fixtures, actions, get watch() { return watch; }, get changes() { return changeCount; },
     advance: ms => { time += ms; }, move: loc => { location = loc; }, palette: p => { palette = p; },
     active: value => { active = value; }, checking: value => { checking = value; }, terminal: value => { terminal = value; },
     async idle() {
@@ -92,15 +96,15 @@ async function setup(text, path = 'notes.md', options) {
   await env.idle();
   return { s, ...env };
 }
-const blocks = s => s.file.content.document.blocks;
+const blocks = s => s.activeFile().document.blocks;
 
 for (const eol of ['\n', '\r\n', '\r']) test(`frontmatter, fence segmentation and exact ranges (${JSON.stringify(eol)})`, async () => {
   const raw = ['\uFEFF---', 'title: Release', 'owners:', '  - core', 'notes: >-', '  two words', '...', '',
     '# Release', '<USER_REQUEST>Literal</USER_REQUEST>', '', '````markdown', '```mermaid', 'gantt', '```', '````',
     '', ' ~~~Mermaid', 'flowchart LR', 'A --> B', '   ~~~~~', '', 'Detail', '', '```mermaid', 'sequenceDiagram', 'A->>B: done', '```'].join(eol);
   const { s } = await setup(raw, 'RELEASE.MARKDOWN');
-  assert.equal(s.file.mode, 'preview');
-  assert.deepEqual(s.file.content.document.frontmatter, { start: 0, end: raw.indexOf(eol + '# Release'),
+  assert.equal(s.activeFile().mode, 'preview');
+  assert.deepEqual(s.activeFile().document.frontmatter, { start: 0, end: raw.indexOf(eol + '# Release'),
     startLine: 1, endLine: 7, fields: [{ key: 'title', value: 'Release' }, { key: 'owners', value: '- core' }, { key: 'notes', value: 'two words' }] });
   assert.deepEqual(blocks(s).map(b => [b.kind, b.startLine, b.endLine]), [
     ['prose', 8, 17], ['diagram', 18, 21], ['prose', 22, 24], ['diagram', 25, 28],
@@ -114,7 +118,7 @@ for (const eol of ['\n', '\r\n', '\r']) test(`frontmatter, fence segmentation an
 test('no frontmatter unless it is leading and closed; ordinary fences mask nested examples', async () => {
   const raw = ['---', 'not a closed frontmatter block', '> ```mermaid', '> fake', '> ```', '~~~text', '```mermaid', 'still text', '```', '~~~', '```mermaid', 'graph TD', 'A --> B', ''].join('\n');
   const { s } = await setup(raw);
-  assert.equal(s.file.content.document.frontmatter, null);
+  assert.equal(s.activeFile().document.frontmatter, null);
   assert.deepEqual(blocks(s).map(b => [b.kind, b.startLine, b.endLine]), [['prose', 1, 10], ['diagram', 11, 13]]);
 });
 
@@ -162,11 +166,11 @@ test('graphic not exposed before awaited cache write; unsupported syntax, failed
   fixtures.writer = () => new Promise(resolve => { release = resolve; });
   s.prepareGraphics(h);
   while (!release) await turn();
-  assert.equal(s.file.graphics.size, 0);
+  assert.equal(s.diagramCard(blocks(s)[0]).asset, null);
   release();
   await env.idle();
   fixtures.writer = null;
-  assert.equal(s.file.graphics.get(blocks(s)[0].id).status, 'graphic');
+  assert.equal(s.diagramCard(blocks(s)[0]).asset.status, 'graphic');
   assert.match((await s.graphic({ source: 'pie\n"Yes": 4' }, h)).notice, /Unsupported diagram type/);
   assert.match((await s.graphic({ source: 'flowchart SIDEWAYS\nA --> B' }, h)).notice, /Invalid mermaid header/);
   assert.equal((await s.graphic({ source: 'sequenceDiagram\n!!!' }, h)).status, 'fallback');
@@ -194,7 +198,7 @@ test('named XY chart series keep their original titles in Diagram References', a
   s.prepareGraphics(h);
   await idle();
   const block = blocks(s)[0];
-  assert.equal(s.file.graphics.get(block.id).status, 'graphic');
+  assert.equal(s.diagramCard(block).asset.status, 'graphic');
   assert.equal(s.reference(block).text, `@notes.md:1-7\n\n${fence(source)}`);
 });
 
@@ -209,14 +213,14 @@ test('CSS-like diagram labels and their metadata survive static normalization an
   const { s, h, idle } = await setup(fence('flowchart LR\nA["var(--port)"] --> B["color-mix(in srgb, red, blue)"]'));
   s.prepareGraphics(h);
   await idle();
-  const block = blocks(s)[0], preview = s.file.graphics.get(block.id);
+  const block = blocks(s)[0], preview = s.diagramCard(block).asset;
   assert.equal(preview.status, 'graphic', preview.notice);
   assert.match(preview.svg, /<text[^>]*fill="#[0-9a-f]{6}"[^>]*>var\(--port\)<\/text>/);
   assert.match(preview.svg, /<text[^>]*>color-mix\(in srgb, red, blue\)<\/text>/);
   assert.match(preview.svg, /data-label="var\(--port\)"/);
   // A new Lightbox can retrieve the static seed even if its raw LRU has evicted
   // the layout. The CSS check must not mistake the literal text for live CSS.
-  const seed = s.lightboxSeed(block);
+  const seed = s.diagramViewer(block).previewAsset;
   const lb = new LightboxSession({ source: block.source, path: 'diagram.md', startLine: block.startLine,
     endLine: block.endLine, previewAsset: seed },
     { assets: new DiagramAssets(() => assert.fail('already-laid-out seed should be reused')) });
@@ -259,12 +263,10 @@ test('Lightbox first paint is the Preview asset and a delayed higher-density wri
   panel.prepareGraphics(h);
   await env.idle();
   const block = blocks(panel)[0];
-  const seed = JSON.parse(JSON.stringify(panel.lightboxSeed(block)));
-  assert.equal(seed.path, panel.file.graphics.get(block.id).path);
-  const overlay = new LightboxSession(
-    { source: block.source, path: 'notes.md', startLine: block.startLine, endLine: block.endLine, previewAsset: seed },
-    { assets: shared },
-  );
+  const options = JSON.parse(JSON.stringify(panel.diagramViewer(block)));
+  const seed = options.previewAsset;
+  assert.equal(seed.path, panel.diagramCard(block).asset.path);
+  const overlay = new LightboxSession(options, { assets: shared });
   let finishWrite;
   fixtures.writer = () => new Promise(resolve => { finishWrite = resolve; });
   overlay.prepare(h);
@@ -438,6 +440,56 @@ test('image backdrop checking mode never touches shared or local storage', () =>
   assert.equal(preference.cycle(), 'grid');
 });
 
+test('a shared preference uses live values first and falls back to persisted JSON without writing', () => {
+  const key = 'file-enhance-md.diagram-window.size', calls = [];
+  let live = { width: 700, height: 500 }, saved = '{"width":500,"height":400}', localBroken = false, checking = false;
+  const size = storedPreference({
+    checking: () => checking,
+    shared: name => { calls.push(['shared', name]); return live; },
+    setShared: (name, value) => { calls.push(['set-shared', name, value]); live = value; },
+    readLocal: name => { calls.push(['local', name]); return saved; },
+    writeLocal: (name, value) => { calls.push(['set-local', name, value]); if (localBroken) throw new Error('offline'); },
+  }, key, { acceptShared: Boolean, decode: JSON.parse, encode: JSON.stringify });
+  assert.deepEqual(size.get(), { width: 700, height: 500 });
+  assert.deepEqual(calls.splice(0), [['shared', key]]);
+  live = false;
+  assert.deepEqual(size.get(), { width: 500, height: 400 });
+  assert.deepEqual(calls.splice(0), [['shared', key], ['local', key]]);
+  saved = '0';
+  assert.equal(size.get(), 0, 'keep the parsed local value even when it is falsy');
+  saved = '{';
+  assert.equal(size.get(), null);
+  calls.length = 0;
+  localBroken = true;
+  size.set({ width: 800, height: 600 });
+  assert.deepEqual(calls.splice(0), [['set-local', key, '{"width":800,"height":600}'], ['set-shared', key, { width: 800, height: 600 }]]);
+  checking = true;
+  assert.equal(size.get(), null);
+  size.set({ width: 900, height: 700 });
+  assert.deepEqual(calls, [], 'check does not touch either store');
+});
+
+test('local-only zoom stays a raw string and never touches storage during check', () => {
+  const key = 'preview.zoom.percent';
+  let checking = false, raw = '', reads = 0, writes = 0;
+  const unexpected = () => assert.fail('unexpected preference I/O');
+  const zoom = storedPreference({
+    checking: () => checking, shared: unexpected, setShared: unexpected,
+    readLocal: name => { assert.equal(name, key); reads++; if (raw === null) throw new Error('offline'); return raw; },
+    writeLocal: (name, value) => { assert.equal(name, key); writes++; raw = value; },
+  }, key, { encode: String });
+  assert.equal(zoom.get(), '');
+  zoom.set(145);
+  assert.equal(zoom.get(), '145');
+  raw = null;
+  assert.equal(zoom.get(), null);
+  checking = true;
+  assert.equal(zoom.get(), null);
+  zoom.set(175);
+  assert.equal(zoom.update(unexpected), null);
+  assert.deepEqual([reads, writes], [3, 1]);
+});
+
 test('Lightbox inline images reuse the prepared file, open at min(Fit, 100%), and expose no sibling navigation', () => {
   const desktop = { width: 1300, height: 900 }, { h } = fake();
   for (const format of ['PNG', 'SVG']) {
@@ -606,7 +658,7 @@ test('space switches clear the Filter query immediately but reset the retained f
   env.move({ cwd: '/other', on: null, space: 'local' });
   assert.equal(s.syncLocation(h), true);
   s.deferFilterReset(() => input, callback => queued.push(callback), reset);
-  assert.equal(s.context.query, '', 'the next render already shows the tree');
+  assert.equal(s.browser().query, '', 'the next render already shows the tree');
   assert.equal(input, 'old query', 'no retained-field mutation in render');
   assert.deepEqual(events, []);
   queued.shift()('task');
@@ -622,24 +674,24 @@ test('space switches clear the Filter query immediately but reset the retained f
   s.setFilter(input, h);
   queued.shift()('later task');
   assert.equal(input, 'fresh search', 'do not overwrite input typed before the deferred cleanup');
-  assert.equal(s.context.query, 'fresh search');
+  assert.equal(s.browser().query, 'fresh search');
   assert.equal(events.length, 1);
   await env.idle();
 });
 
 test('an open Preview changes palettes immediately and never reuses a different theme’s visible graphic', async () => {
   const { s, h, palette, idle, writes } = await setup(fence(flow));
-  const id = blocks(s)[0].id;
+  const [block] = blocks(s);
   s.prepareGraphics(h); await idle();
-  const darkPath = s.file.graphics.get(id).path;
+  const darkPath = s.diagramCard(block).asset.path;
   palette(light);
   s.prepareGraphics(h);
-  assert.equal(s.file.graphics.has(id), false, 'old palette is no longer mounted');
+  assert.equal(s.diagramCard(block).asset, null, 'old palette is no longer mounted');
   await idle();
-  assert.notEqual(s.file.graphics.get(id).path, darkPath);
+  assert.notEqual(s.diagramCard(block).asset.path, darkPath);
   palette(dark);
   s.prepareGraphics(h); await idle();
-  assert.equal(s.file.graphics.get(id).path, darkPath);
+  assert.equal(s.diagramCard(block).asset.path, darkPath);
   assert.equal(writes.length, 2);
 });
 
@@ -649,25 +701,25 @@ test('Preview References preserve original Markdown and anchor the popup; plain 
   const [p, diagram, tail] = blocks(s);
   const start = p.text.indexOf('**'), end = p.text.indexOf(' item') + ' item'.length;
   const position = { x: 120, y: 62 };
-  const popup = s.selectPreview(s.file, p, { text: 'strong and a link.\nA list item', range: { start, end }, position }, h);
+  const popup = s.selectPreview(s.activeFile().id, p, { text: 'strong and a link.\nA list item', range: { start, end }, position }, h);
   assert.deepEqual(popup.position, position);
   assert.equal(popup.reference.text, '@docs/guide.md:5-6\n\n> **strong** and [a link](https://example.org).\n> - A list item');
   assert.equal(s.reference().text, popup.reference.text);
   s.dispatch(h, 'insert');
   assert.deepEqual(actions, [['clipboard', popup.reference.text], ['terminal.paste']]);
-  s.selectPreview(s.file, tail, { text: 'Trailing text' }, h);
+  s.selectPreview(s.activeFile().id, tail, { text: 'Trailing text' }, h);
   assert.equal(s.reference().text, '@docs/guide.md:13\n\n> Trailing text');
-  s.selectPreview(s.file, p, { text: 'a link. A list item' }, h);
+  s.selectPreview(s.activeFile().id, p, { text: 'a link. A list item' }, h);
   assert.equal(s.reference().text, '@docs/guide.md:4-7\n\n> a link. A list item');
   assert.equal(s.reference(diagram).text, `@docs/guide.md:8-11\n\n${fence(flow)}`);
-  s.selectPreview(s.file, p, null, h);
+  s.selectPreview(s.activeFile().id, p, null, h);
   assert.equal(s.reference().text, '@docs/guide.md');
 });
 
 test('Source View UTF-16 ranges map to original CRLF and trailing line boundaries, and use safe fences', async () => {
   const { s, h } = await setup('zero\r\n😀 let x = `hi`;\r\n```in selection\r\nlast\r\n', 'src/demo.ts');
-  assert.equal(s.file.mode, 'source');
-  const value = s.file.content.editorText;
+  assert.equal(s.activeFile().mode, 'source');
+  const value = s.activeFile().editor.value;
   const start = value.indexOf('😀') + 3, end = value.indexOf('last');
   s.selectSource({ start: end, end: start }, h);
   assert.equal(s.reference().text, '@src/demo.ts:2-3\n\n````ts\nlet x = `hi`;\r\n```in selection\r\n````');
@@ -739,7 +791,7 @@ test('Remote fallback runs pruned find and file reads on the active machine with
   s.open('deep/Notes.md', h);
   await env.idle();
   assert.deepEqual(reads, [{ path: '/work/deep/Notes.md', opts: { on: 'ssh-box' } }]);
-  assert.equal(s.file.content.text, '# Remote');
+  assert.equal(s.activeFile().text, '# Remote');
 });
 
 test('a pending index response cannot leak across locations; expanded folders and last file are keyed by space and cwd', async () => {
@@ -758,14 +810,14 @@ test('a pending index response cannot leak across locations; expanded folders an
   s.tick(h);
   release(result('stale.md\0'));
   await env.idle();
-  assert.equal(s.file, null);
+  assert.equal(s.activeFile(), null);
   assert.equal(s.browser().rows[0].open, false);
   env.move({ cwd: '/different', on: null, space: 'local' });
   s.tick(h); await env.idle();
-  assert.equal(s.file, null);
+  assert.equal(s.activeFile(), null);
   env.move({ cwd: '/work', on: null, space: 'local' });
   s.tick(h); await env.idle();
-  assert.equal(s.file.content.text, '# Local');
+  assert.equal(s.activeFile().text, '# Local');
   assert.deepEqual(s.browser().rows.map(row => row.path), ['docs', 'docs/notes.md']);
 });
 
@@ -790,14 +842,14 @@ test('folder watch reloads an idle Preview and regenerates only changed Diagram 
   s.tick(h); s.open('n.md', h); await env.idle();
   s.prepareGraphics(h); await env.idle();
   const diagrams = () => blocks(s).filter(b => b.kind === 'diagram');
-  const original = diagrams().map(b => s.file.graphics.get(b.id).path);
+  const original = diagrams().map(b => s.diagramCard(b).asset.path);
   assert.equal(writes.length, 2);
   file.set('/work/n.md', `# Changed\n\n${fence(flow.replace('English', 'New'))}\n\n${stay}`);
   env.watch.resolve(['/work/n.md']);
   await env.idle();
   assert.match(blocks(s)[0].text, /Changed/);
   s.prepareGraphics(h); await env.idle();
-  const next = diagrams().map(b => s.file.graphics.get(b.id).path);
+  const next = diagrams().map(b => s.diagramCard(b).asset.path);
   assert.notEqual(next[0], original[0]);
   assert.equal(next[1], original[1]);
   assert.equal(writes.length, 3);
@@ -807,31 +859,31 @@ test('folder watch reloads an idle Preview and regenerates only changed Diagram 
 
 test('source/preview defer the latest disk snapshot while selected and flush immediately after clear', async () => {
   const { s, h, file, advance, idle, active } = await setup('Original **word**');
-  const original = s.file.content;
+  const original = s.activeFile().document;
   const block = blocks(s)[0];
   s.holdSelection(true, h);
   file.set('/work/notes.md', 'Interim');
   advance(10_001); s.tick(h); await idle();
-  assert.equal(s.file.content, original, 'in-progress drag is protected');
-  s.selectPreview(s.file, block, { text: 'word', range: { start: 9, end: 17 } }, h);
+  assert.equal(s.activeFile().document, original, 'in-progress drag is protected');
+  s.selectPreview(s.activeFile().id, block, { text: 'word', range: { start: 9, end: 17 } }, h);
   s.holdSelection(false, h);
-  assert.equal(s.file.content, original, 'settled selection is protected');
+  assert.equal(s.activeFile().document, original, 'settled selection is protected');
   file.set('/work/notes.md', 'Latest');
   advance(10_001); s.tick(h); await idle();
-  assert.equal(s.file.content, original);
-  s.selectPreview(s.file, block, null, h);
-  assert.equal(s.file.content.text, 'Latest');
+  assert.equal(s.activeFile().document, original);
+  s.selectPreview(s.activeFile().id, block, null, h);
+  assert.equal(s.activeFile().text, 'Latest');
   s.toggleView(h);
   s.selectSource({ start: 0, end: 6 }, h);
   active(false);
   file.set('/work/notes.md', 'Changed while inactive');
   advance(15_000); s.tick(h); await idle();
-  assert.equal(s.file.content.text, 'Latest');
+  assert.equal(s.activeFile().text, 'Latest');
   active(true); s.tick(h); await idle();
-  assert.equal(s.file.content.text, 'Latest');
+  assert.equal(s.activeFile().text, 'Latest');
   assert.match(s.reference().text, /Latest/);
   s.selectSource({ start: 0, end: 0 }, h);
-  assert.equal(s.file.content.text, 'Changed while inactive');
+  assert.equal(s.activeFile().text, 'Changed while inactive');
 });
 
 test('watch publication samples a Source View keyboard selection even before the next poll', async () => {
@@ -842,84 +894,164 @@ test('watch publication samples a Source View keyboard selection even before the
   file.set('/work/src.ts', 'const changed = true;');
   env.watch.resolve(['/work/src.ts']);
   await env.idle();
-  assert.equal(s.file.content.text, 'const original = true;');
+  assert.equal(s.activeFile().text, 'const original = true;');
   assert.equal(s.reference().text, '@src.ts:1\n\n```ts\noriginal\n```');
   s.tick(h, { start: 14, end: 14 });
-  assert.equal(s.file.content.text, 'const changed = true;');
+  assert.equal(s.activeFile().text, 'const changed = true;');
   s.close();
 });
 
 test('read-only failure states, truncation, and file removal/reappearance are safe', async () => {
   const { s, h, file, advance, idle, writes } = await setup();
-  assert.match(s.file.content.error, /no longer available/);
+  assert.match(s.activeFile().error, /no longer available/);
   file.set('/work/notes.md', 'binary\0data');
   advance(10_001); s.tick(h); await idle();
-  assert.match(s.file.content.error, /Binary file/);
+  assert.match(s.activeFile().error, /Binary file/);
   file.set('/work/notes.md', new Error('read limit'));
   advance(10_001); s.tick(h); await idle();
-  assert.match(s.file.content.error, /too large/);
+  assert.match(s.activeFile().error, /too large/);
   file.set('/work/notes.md', 'A'.repeat(399_999) + '😀e');
   advance(10_001); s.tick(h); await idle();
-  assert.equal(s.file.content.truncated, true);
-  assert.equal(s.file.content.text.length, 399_999);
+  assert.equal(s.activeFile().banner, 'Preview limited to the first 400,000 characters.');
+  assert.equal(s.activeFile().text.length, 399_999);
   assert.equal(writes.length, 0);
 });
 
 const MiB = 1024 ** 2;
 const imageFixture = (ext, base = 'sample') => readFile(new URL(`./fixtures/raster/${base}.${ext}`, import.meta.url));
 
-function rasterFake(options) {
-  const env = fake(options), images = new Map(), stamps = new Map(), binary = new Map(), imageCalls = [];
-  const { h } = env;
+function fakeImageIO() {
+  const images = new Map(), stamps = new Map(), binary = new Map(), imageCalls = [];
   let sandbox = false, blockWrite;
-  Object.assign(h, {
-    rasterStat: async (path, on) => {
+  const adapter = {
+    stat: async (path, on) => {
       imageCalls.push(['stat', path, on]);
       return images.has(path) ? { size: images.get(path).length, stamp: stamps.get(path) ?? 'first' } : null;
     },
-    readLocalRaster: async path => {
+    readLocal: async path => {
       imageCalls.push(['local-read', path]);
       if (sandbox) throw new Error('path is outside home');
       return images.get(path);
     },
-    readRasterChunk: async (path, on, offset, blocks) => {
+    readChunk: async (path, on, offset, blocks) => {
       imageCalls.push(['chunk', path, on, offset, blocks]);
       return images.get(path).subarray(offset, offset + blocks * MiB);
     },
-    hashRaster: bytes => { imageCalls.push(['hash']); return createHash('sha256').update(bytes).digest('hex'); },
-    decodeUtf8: bytes => Buffer.from(bytes).toString('utf8'),
-    encodeUtf8: text => Buffer.from(text, 'utf8'),
-    listRasterCache: async () => { imageCalls.push(['list']); return [...binary.keys()]; },
-    hasRasterCache: async name => { imageCalls.push(['cache-exists']); return binary.has(name); },
-    readRasterCache: async name => binary.get(name),
-    writeRasterCache: async (name, bytes) => {
+    listCache: async () => { imageCalls.push(['list']); return [...binary.keys()]; },
+    hasCache: async name => { imageCalls.push(['cache-exists']); return binary.has(name); },
+    readCache: async name => binary.get(name),
+    writeCache: async (name, bytes) => {
       imageCalls.push(['write', name]);
       if (blockWrite) await blockWrite();
       binary.set(name, bytes);
     },
-    removeRasterCache: async name => { imageCalls.push(['remove', name]); binary.delete(name); },
-  });
-  return { env, images, stamps, binary, imageCalls, outsideHome() { sandbox = true; }, blockWrites(fn) { blockWrite = fn; } };
+    removeCache: async name => { imageCalls.push(['remove', name]); binary.delete(name); },
+  };
+  return { adapter, images, stamps, binary, imageCalls, outsideHome() { sandbox = true; }, blockWrites(fn) { blockWrite = fn; } };
 }
 
+test('a host reload gets fresh ImageAssets methods and still serializes cache writes', { skip: !nodeModule.registerHooks }, async () => {
+  const url = new URL('../mods/file-enhance-md/host.js', import.meta.url);
+  const herdr = `data:text/javascript,${encodeURIComponent(`
+    export const checking = () => false;
+    export const appHome = null, closeOverlay = null, exec = null, focused = null, notify = null, openOverlay = null,
+      panes = null, props = null, readTextFile = null, run = null, settings = null, setShared = null, shared = null,
+      spaces = null, terminals = null, theme = null, watchFolder = null, window = null, writeTextFile = null;
+  `)}`;
+  const hooks = nodeModule.registerHooks({ resolve(specifier, context, nextResolve) {
+    if (context.parentURL?.startsWith(`${url.href}?`)) {
+      if (specifier === 'herdr') return { url: herdr, shortCircuit: true };
+      if (specifier === './core/image-assets.js') specifier += new URL(context.parentURL).search;
+    }
+    return nextResolve(specifier, context);
+  } });
+  const { h, idle, images, binary, imageCalls, blockWrites } = fake();
+  const bytes = await imageFixture('png');
+  images.set('/work/icon.png', bytes);
+  let release;
+  const writing = new Promise(resolve => { release = resolve; });
+  blockWrites(() => writing);
+  let first, second, pending, reloaded;
+  try {
+    const original = await import(`${url.href}?original`);
+    first = original.sharedImageAssets();
+    pending = first.load(h, h.location(), 'icon.png');
+    await turn();
+    assert.equal(imageCalls.filter(([op]) => op === 'write').length, 1, 'first publication is in flight');
+    const replacement = await import(`${url.href}?reloaded`);
+    second = replacement.sharedImageAssets();
+    reloaded = second.load(h, h.location(), 'icon.png');
+    await turn();
+  } finally {
+    release();
+    hooks.deregister();
+  }
+  const [before, after] = await Promise.all([pending, reloaded]);
+  await idle();
+  assert.notEqual(first.load, second.load, 'reloaded views use the new module implementation');
+  assert.ok(before.image && after.image);
+  assert.equal(after.image.path, before.image.path);
+  assert.equal(imageCalls.filter(([op]) => op === 'write').length, 1, 'both versions share the same publication lease');
+  assert.equal(binary.size, 1);
+});
+
+test('activeFile snapshots keep stable handles without exposing editable session state', async () => {
+  const { s, h, idle, images, fixtures } = await setup(`---\ntitle: Original\n---\nText for selection.\n\n${fence(flow)}`);
+  assert.equal('file' in s, false);
+  const preview = s.activeFile(), [prose, diagram] = preview.document.blocks;
+  const fileId = preview.id;
+  preview.path = 'mutated.md';
+  preview.mode = 'image';
+  assert.throws(() => { preview.document.frontmatter.fields[0].value = 'mutated'; }, TypeError);
+  assert.throws(() => { prose.text = 'changed'; }, TypeError);
+  assert.equal(s.activeFile().path, 'notes.md');
+  assert.equal(s.activeFile().mode, 'preview');
+  assert.equal(s.activeFile().document.frontmatter.fields[0].value, 'Original');
+  assert.equal(s.activeFile().document.blocks[0], prose, 'render callbacks can retain a published block handle');
+  assert.equal(s.toggleDiagram(diagram), true);
+  assert.equal(s.diagramCard(diagram).sourceMode, true);
+
+  s.toggleView(h);
+  const source = s.activeFile();
+  assert.equal(source.id, fileId);
+  assert.equal(source.mode, 'source');
+  assert.equal(source.editor, s.activeFile().editor, 'the editor descriptor is stable until its content changes');
+  assert.throws(() => { source.editor.value = 'changed'; }, TypeError);
+  assert.match(s.activeFile().editor.value, /Text for selection/);
+
+  fixtures.folders.set('/work', dir(['f', 'a.png'], ['f', 'b.png']));
+  images.set('/work/a.png', await imageFixture('png'));
+  s.open('a.png', h); await idle();
+  const current = s.activeFile();
+  assert.notEqual(current.id, fileId);
+  assert.equal(current.mode, 'image');
+  assert.equal(s.selectPreview(fileId, prose, { text: 'Text' }, h), null);
+  assert.equal(s.imageViewer('stale', fileId, h), null);
+  const detached = s.activeFile();
+  detached.image.width = 1;
+  detached.navigation.next = 'fake.png';
+  assert.equal(s.activeFile().image.width, 48);
+  assert.equal(s.activeFile().navigation.next, 'b.png');
+});
+
 test('opens raster files with real dimensions and whole-file References', async () => {
-  const { env, images, imageCalls } = rasterFake(), { h, idle, actions } = env, s = new FileSession('130');
+  const { h, idle, actions, images, imageCalls } = fake(), s = new FileSession('130');
   s.tick(h); await idle();
   for (const [extension, format] of [['png', 'PNG'], ['jpg', 'JPEG'], ['jpeg', 'JPEG'], ['webp', 'WebP'], ['gif', 'GIF'], ['bmp', 'BMP'], ['ico', 'ICO']]) {
     const path = `assets/Sample.${extension.toUpperCase()}`, bytes = await imageFixture(extension === 'jpeg' ? 'jpg' : extension);
     images.set(`/work/${path}`, bytes);
     assert.equal(isImage(path), true);
     s.open(path, h); await idle();
-    assert.equal(s.file.mode, 'raster');
-    const image = s.file.content.image;
-    assert.ok(image, s.file.content.error);
+    assert.equal(s.activeFile().mode, 'image');
+    const image = s.activeFile().image;
+    assert.ok(image, s.activeFile().error);
     assert.deepEqual([image.width, image.height, image.format, image.size], [48, 32, format, bytes.length]);
     assert.match(image.path, /^data\/file-enhance-md\/images\//);
     assert.equal(s.reference().text, `@${path}`);
   }
   images.set('/work/lossless.webp', await imageFixture('webp', 'lossless'));
   s.open('lossless.webp', h); await idle();
-  assert.equal(s.file.content.image.width, 48);
+  assert.equal(s.activeFile().image.width, 48);
   s.dispatch(h, 'insert'); s.dispatch(h, 'copy');
   assert.deepEqual(actions.slice(0, 3), [['clipboard', '@lossless.webp'], ['terminal.paste'], ['clipboard', '@lossless.webp']]);
   assert.ok(imageCalls.some(([op]) => op === 'local-read'));
@@ -956,7 +1088,7 @@ test('Markdown splits image cards among prose and diagrams with exact original l
 });
 
 test('outside-workspace, absolute, malformed, and unsupported inline images do no image I/O or emit References', async () => {
-  const { env, imageCalls } = rasterFake(), { h, idle, file, actions } = env, s = new FileSession();
+  const { h, idle, file, actions, imageCalls } = fake(), s = new FileSession();
   const invalid = ['../../secret.png', '%2e%2e/%2E%2e/secret.png', '/root.png', '%2froot.png', '%5c%5cserver/root.png',
     'C:/Windows/secret.png', String.raw`C:\Windows\secret.png`, 'a/%00.png', 'a/%0A.png', 'a/..%20/b.png', 'bad%zz.png', 'doc.pdf'];
   const prose = ['![Remote](http://example.invalid/remote.png)', '![Scheme](file:///secret.png)',
@@ -971,14 +1103,14 @@ test('outside-workspace, absolute, malformed, and unsupported inline images do n
     assert.equal(block.path, undefined);
     assert.equal(s.reference(block), null);
     s.dispatch(h, 'copy', s.reference(block));
-    assert.equal(s.inlineViewer(s.file, block, h), null);
+    assert.equal(s.inlineViewer(s.activeFile().id, block, h), null);
   }
   assert.deepEqual(imageCalls, []);
   assert.deepEqual(actions, []);
 });
 
 test('inline cards prepare supported raster and original-color SVG once per path, reuse the cache, and seed an isolated viewer', async () => {
-  const { env, images, binary, imageCalls } = rasterFake(), { h, idle, file, actions } = env, s = new FileSession();
+  const { h, idle, file, actions, images, binary, imageCalls } = fake(), s = new FileSession();
   const formats = { png: 'PNG', jpg: 'JPEG', jpeg: 'JPEG', webp: 'WebP', gif: 'GIF', bmp: 'BMP', ico: 'ICO', svg: 'SVG' };
   const lines = [];
   for (const extension of Object.keys(formats)) {
@@ -990,25 +1122,92 @@ test('inline cards prepare supported raster and original-color SVG once per path
   file.set('/work/guide/gallery.md', lines.join('\n'));
   s.syncLocation(h); s.open('guide/gallery.md', h); await idle();
   for (const block of blocks(s)) {
-    const result = s.file.inline.visible.get(block.path);
+    const result = s.inlineImage(block.path);
     assert.ok(result.image, result.error);
     assert.equal(result.image.format, formats[block.path.split('.').at(-1)]);
-    assert.equal(s.inlineViewer(s.file, block, h).imageNavigation, undefined, 'inline overlays cannot step siblings');
+    assert.equal(s.inlineViewer(s.activeFile().id, block, h).imageNavigation, undefined, 'inline overlays cannot step siblings');
   }
   const all = blocks(s), png = all[0], svg = all.at(-2), last = all.at(-1);
   assert.equal(last.path, png.path);
   assert.equal(last.name, 'picture file.png');
   assert.equal(imageCalls.filter(([op, path]) => op === 'stat' && path === `/work/${png.path}`).length, 1);
-  const cachedSvg = s.inlineViewer(s.file, svg, h).imageAsset;
+  const cachedSvg = s.inlineViewer(s.activeFile().id, svg, h).imageAsset;
   assert.match(binary.get(cachedSvg.path.split('/').at(-1)).toString(), /fill="red"/);
   assert.deepEqual([cachedSvg.width, cachedSvg.height], [32, 16]);
   s.dispatch(h, 'insert', s.reference(png)); s.dispatch(h, 'copy', s.reference(svg));
   assert.deepEqual(actions.slice(0, 3), [['clipboard', '@art/picture file.png'], ['terminal.paste'], ['clipboard', '@art/picture file.svg']]);
-  const pngAsset = s.inlineViewer(s.file, png, h).imageAsset;
+  const pngAsset = s.inlineViewer(s.activeFile().id, png, h).imageAsset;
   const writes = imageCalls.filter(([op]) => op === 'write').length;
   s.open(png.path, h); await idle();
-  assert.equal(s.file.content.image.path, pngAsset.path);
+  assert.equal(s.activeFile().image.path, pngAsset.path);
   assert.equal(imageCalls.filter(([op]) => op === 'write').length, writes);
+});
+
+test('an inline Lightbox republishes an evicted image on startup without watching or polling', async () => {
+  const env = fake(), { h, idle, file, images, binary, imageCalls } = env;
+  const pipeline = new ImageAssets(), s = new FileSession(null, undefined, pipeline);
+  file.set('/work/docs/preview.md', '![Swatch](swatch.svg)');
+  images.set('/work/docs/swatch.svg', siblingSvg);
+  s.syncLocation(h); s.open('docs/preview.md', h); await idle();
+  const options = s.inlineViewer(s.activeFile().id, blocks(s)[0], h);
+  const seed = options.imageAsset;
+  assert.ok(binary.delete(seed.path.split('/').at(-1)));
+  env.advance(10_000);
+  h.watch = () => assert.fail('an inline Lightbox must not start a watch');
+  const stat = h.image.stat, scopes = [];
+  h.image.stat = (path, on, root) => { scopes.push(root); return stat(path, on); };
+  imageCalls.length = 0;
+  const lb = new LightboxSession(options, { images: pipeline });
+  assert.equal(lb.view(h).asset.path, seed.path, 'the preview seed is still available on the first frame');
+  lb.start(h); await idle();
+  const state = lb.view(h);
+  assert.equal(state.ready, true);
+  assert.equal(state.notice, null);
+  assert.notEqual(state.asset.path, seed.path);
+  assert.match(binary.get(state.asset.path.split('/').at(-1)).toString(), /fill="red"/);
+  assert.deepEqual(scopes, ['/work'], 'the startup load remains scoped to the opening workspace');
+  assert.equal(state.navigation, null);
+  assert.equal(lb.hasPolling, false);
+  assert.equal(lb.step(1, h), false);
+  imageCalls.length = 0;
+  lb.poll(h); await idle();
+  assert.deepEqual(imageCalls, []);
+  lb.close();
+});
+
+for (const cancel of ['close', 'move']) test(`an inline Lightbox discards a startup result after ${cancel}`, async () => {
+  const env = fake(), { h, idle, file, images, imageCalls } = env;
+  const pipeline = new ImageAssets(), s = new FileSession(null, undefined, pipeline);
+  file.set('/work/preview.md', '![Swatch](swatch.svg)');
+  images.set('/work/swatch.svg', siblingSvg);
+  s.syncLocation(h); s.open('preview.md', h); await idle();
+  const options = s.inlineViewer(s.activeFile().id, blocks(s)[0], h);
+  const lb = new LightboxSession(options, { images: pipeline });
+  imageCalls.length = 0;
+  env.checking(true);
+  lb.start(h); await idle();
+  assert.deepEqual(imageCalls, [], 'check mode does not even stat the image');
+  env.checking(false);
+  const openedIn = h.location();
+  env.move({ ...openedIn, space: 'unexpected' });
+  lb.start(h); await idle();
+  assert.deepEqual(imageCalls, [], 'stale overlay props do not start I/O in a different workspace');
+  env.move(openedIn);
+  const stat = h.image.stat;
+  let release;
+  h.image.stat = async (...args) => {
+    await new Promise(resolve => { release = resolve; });
+    return stat(...args);
+  };
+  images.delete('/work/swatch.svg'); // A completed load would replace the seed with a missing-file notice.
+  lb.start(h); await turn();
+  assert.ok(release, 'startup load is in flight');
+  if (cancel === 'close') lb.close();
+  else env.move({ ...h.location(), space: 'other' });
+  const changes = env.changes;
+  release(); await idle();
+  assert.equal(lb.view(h).asset.path, options.imageAsset.path);
+  assert.equal(env.changes, changes, 'no redraw was published by the stale load');
 });
 
 test('inline layout fits native aspect ratio and responds synchronously to Markdown zoom including horizontal overflow', () => {
@@ -1024,17 +1223,17 @@ test('inline layout fits native aspect ratio and responds synchronously to Markd
 
 test('inline fallback notices and preflight use the workspace and byte cap on the right machine', async () => {
   for (const on of [null, 'ssh']) {
-    const { env, images, imageCalls } = rasterFake({ location: { cwd: '/work', on, space: 'image-caps' } });
-    const { h, file, idle } = env, s = new FileSession(), scoped = [];
-    const stat = h.rasterStat, read = h.readRasterChunk;
-    h.rasterStat = (...args) => { scoped.push(args); return stat(...args); };
-    h.readRasterChunk = (...args) => { assert.equal(args[4], '/work'); return read(...args); };
+    const { h, file, idle, images, imageCalls } = fake({ location: { cwd: '/work', on, space: 'image-caps' } });
+    const s = new FileSession(), scoped = [];
+    const { stat, readChunk } = h.image;
+    h.image.stat = (...args) => { scoped.push(args); return stat(...args); };
+    h.image.readChunk = (...args) => { assert.equal(args[4], '/work'); return readChunk(...args); };
     file.set('/work/docs/bad.md', '![Missing](missing.png)\n![Too big](large.webp)\n![Bad raster](bad.png)\n![Bad SVG](bad.svg)');
     images.set('/work/docs/large.webp', Buffer.alloc((on ? 5 : 10) * MiB + 1));
     images.set('/work/docs/bad.png', Buffer.from('not a PNG'));
     images.set('/work/docs/bad.svg', Buffer.from('<svg><rect>'));
     s.syncLocation(h); s.open('docs/bad.md', h); await idle();
-    const results = blocks(s).map(b => s.file.inline.visible.get(b.path));
+    const results = blocks(s).map(b => s.inlineImage(b.path));
     assert.match(results[0].error, /missing/);
     assert.match(results[1].error, new RegExp(`too large.+limit ${on ? 5 : 10}\\.0 MiB`));
     assert.match(results[2].error, /[Cc]orrupt|unsupported/i);
@@ -1045,10 +1244,52 @@ test('inline fallback notices and preflight use the workspace and byte cap on th
   }
 });
 
+test('workspace and image I/O use the same Windows dispatch and PowerShell path escaping', async () => {
+  for (const on of [null, 'win-ssh']) {
+    const calls = [], cwd = "C:/Sam's ’work", path = `${cwd}/cat's.png`;
+    const host = { checking: () => false, nativeWindows: () => !on, exec: async (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      if (cmd === 'git') return result('', 1);
+      if (cmd !== 'powershell') throw new Error(`Cannot start ${cmd}: program not found`);
+      if (args.at(-1).includes('$f=Get-Item')) return result('3 stamp');
+      if (args.at(-1).includes('ConvertTo-Json')) return result(JSON.stringify({ name: "cat's.png", dir: false }));
+      return result(zero(["cat's.png"]));
+    } };
+    assert.deepEqual(await listDirectory(host, { cwd, on }, ''), [{ name: "cat's.png", dir: false }]);
+    assert.deepEqual(await imageHost(host).stat(path, on, cwd), { size: 3, stamp: 'stamp' });
+    assert.deepEqual(await searchIndex(host, { cwd, on }), [{ path: "cat's.png", lower: "cat's.png" }]);
+    const expected = on
+      ? ['sh', 'powershell', 'sh', 'powershell', 'git', 'find', 'powershell']
+      : ['powershell', 'powershell', 'git', 'powershell'];
+    assert.deepEqual(calls.map(({ cmd }) => cmd), expected);
+    assert.ok(calls.every(({ opts }) => opts.on === on));
+    const [listing, stat] = calls.filter(({ cmd }) => cmd === 'powershell');
+    assert.ok(listing.args.at(-1).includes("$p = 'C:/Sam''s ’’work'"));
+    assert.ok(stat.args.at(-1).includes("$p='C:/Sam''s ’’work/cat''s.png'"));
+    assert.ok(stat.args.at(-1).includes("$root='C:/Sam''s ’’work'"));
+  }
+});
+
+test('ordinary Unix errors do not fall back to PowerShell for workspace or image I/O', async () => {
+  for (const on of [null, 'ssh']) {
+    const calls = [], cwd = '/work';
+    const host = { checking: () => false, nativeWindows: () => false, exec: async cmd => {
+      calls.push(cmd);
+      if (cmd === 'git') return result('', 1);
+      if (cmd === 'find') return { ...result('', 1), stderr: 'Permission denied' };
+      throw new Error('Permission denied');
+    } };
+    await assert.rejects(listDirectory(host, { cwd, on }, ''), /Permission denied/);
+    await assert.rejects(imageHost(host).stat(`${cwd}/cat.png`, on), /Permission denied/);
+    await assert.rejects(searchIndex(host, { cwd, on }), /Permission denied/);
+    assert.deepEqual(calls, ['sh', 'sh', 'git', 'find']);
+  }
+});
+
 test('native scoped raster reads reject file and directory links pointing outside the workspace', { skip: process.platform === 'win32' }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'image-scope-')), workspace = join(dir, 'work'), outside = join(dir, 'work-other');
   const platformExec = promisify(execFile);
-  const host = rasterHost({ checking: () => false, nativeWindows: () => false, appHome: () => dir,
+  const host = imageHost({ checking: () => false, nativeWindows: () => false, appHome: () => dir,
     exec: async (name, args) => {
       try { return { ...(await platformExec(name, args)), code: 0 }; }
       catch (e) { return { code: e.code, stdout: e.stdout, stderr: e.stderr }; }
@@ -1060,49 +1301,62 @@ test('native scoped raster reads reject file and directory links pointing outsid
     await writeFile(nativeFile, bytes); await writeFile(outsideFile, 'Do not read');
     await symlink(outside, join(workspace, 'dir-link'));
     await symlink(outsideFile, join(workspace, 'file-link.png'));
-    assert.equal((await host.rasterStat(nativeFile, null, workspace)).size, bytes.length);
-    assert.deepEqual(await host.readRasterChunk(nativeFile, null, 0, 1, workspace), bytes);
+    assert.equal((await host.stat(nativeFile, null, workspace)).size, bytes.length);
+    assert.deepEqual(await host.readChunk(nativeFile, null, 0, 1, workspace), bytes);
     for (const link of [join(workspace, 'dir-link', 'secret.png'), join(workspace, 'file-link.png')]) {
-      assert.match((await host.rasterStat(link, null, workspace)).error, /outside the workspace/);
-      await assert.rejects(host.readRasterChunk(link, null, 0, 1, workspace), /Cannot read image bytes/);
+      assert.match((await host.stat(link, null, workspace)).error, /outside the workspace/);
+      await assert.rejects(host.readChunk(link, null, 0, 1, workspace), /Cannot read image bytes/);
     }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test('inline image and Markdown watch refreshes defer during held/settled Selection and flush the latest changes', async () => {
-  const { env, images, imageCalls, stamps } = rasterFake({ watching: true, git: false }), { h, idle, file } = env;
+  const env = fake({ watching: true, git: false }), { h, idle, file, images, binary, imageCalls, stamps } = env;
   const s = new FileSession(), notes = '/work/docs/watch.md', target = '/work/docs/image.svg';
   file.set(notes, 'Keep this selection.\n\n![Original](image.svg)\n');
   images.set(target, siblingSvg);
   const changedSvg = color => Buffer.from(siblingSvg.toString().replace('red', color));
   s.syncLocation(h); s.open('docs/watch.md', h); await idle();
-  const f = s.file, before = f.inline.visible.get('docs/image.svg').image, prose = blocks(s)[0];
+  const fileId = s.activeFile().id, before = s.inlineImage('docs/image.svg').image, prose = blocks(s)[0];
   imageCalls.length = 0;
   env.watch.resolve([target]); await idle();
-  assert.deepEqual(imageCalls, [['stat', target, null], ['cache-exists']], 'resident asset skips transfer, hashing and writes');
+  assert.deepEqual(imageCalls, [['stat', target, null], ['cache-exists']], 'resident asset skips transfer and writes');
   s.holdSelection(true, h);
+  imageCalls.length = 0;
   images.set(target, changedSvg('tan')); stamps.set(target, 'changed-1');
   env.watch.resolve([target]); await idle();
-  assert.equal(f.inline.visible.get('docs/image.svg').image, before);
-  assert.notEqual(f.inline.pending.get('docs/image.svg').image.path, before.path);
-  s.selectPreview(f, prose, { text: 'Keep this selection.', range: { start: 0, end: 20 } }, h);
+  assert.deepEqual(s.inlineImage('docs/image.svg').image, before);
+  assert.ok(imageCalls.some(([op]) => op === 'write'), 'deferred inline update prepares in the background');
+  const probe = s.inlineImage('docs/image.svg');
+  probe.image.path = 'mutated';
+  assert.equal(s.inlineImage('docs/image.svg').image.path, before.path, 'inline snapshots are detached');
+  s.selectPreview(fileId, prose, { text: 'Keep this selection.', range: { start: 0, end: 20 } }, h);
   s.holdSelection(false, h);
+  imageCalls.length = 0;
   images.set(target, changedSvg('lime')); stamps.set(target, 'changed-2');
   const other = '/work/docs/another.svg'; images.set(other, siblingSvg);
   file.set(notes, 'Changed text.\n\n![Renamed](image.svg)\n![Another](another.svg)\n');
   env.watch.resolve([target, notes]); await idle();
   assert.equal(blocks(s)[1].alt, 'Original');
-  assert.equal(f.inline.visible.get('docs/image.svg').image, before);
-  const latest = f.inline.pending.get('docs/image.svg').image;
-  assert.equal(latest.stamp, 'changed-2');
-  assert.equal(f.inline.visible.has('docs/another.svg'), false);
-  s.selectPreview(f, prose, null, h); await idle();
+  assert.deepEqual(s.inlineImage('docs/image.svg').image, before);
+  assert.equal(s.inlineImage('docs/another.svg'), null);
+  const prepared = imageCalls.filter(([op]) => op === 'write');
+  assert.equal(prepared.length, 1, 'the latest change writes before Selection clears');
+  const name = prepared[0][1];
+  assert.match(binary.get(name).toString(), /fill="lime"/);
+  imageCalls.length = 0;
+  s.selectPreview(fileId, prose, null, h); await idle();
   assert.equal(blocks(s)[1].alt, 'Renamed');
-  assert.equal(f.inline.visible.get('docs/image.svg').image, latest);
-  assert.ok(f.inline.visible.get('docs/another.svg').image);
-  assert.equal(s.inlineViewer(f, prose, h), null);
+  const latest = s.inlineImage('docs/image.svg').image;
+  assert.equal(latest.stamp, 'changed-2');
+  assert.equal(latest.path, `data/file-enhance-md/images/${name}`, 'flush reuses the exact prepared image');
+  assert.ok(!imageCalls.some(([op, path]) => (op === 'chunk' || op === 'local-read') && path === target),
+    'clearing Selection does not re-transfer the surviving image');
+  assert.ok(!imageCalls.some(([op]) => op === 'write'), 'clearing Selection does not rewrite already prepared images');
+  assert.ok(s.inlineImage('docs/another.svg').image);
+  assert.equal(s.inlineViewer(fileId, prose, h), null);
   images.delete(target); env.watch.resolve([target]); await idle();
-  assert.match(f.inline.visible.get('docs/image.svg').error, /missing/);
+  assert.match(s.inlineImage('docs/image.svg').error, /missing/);
   s.toggleView(h);
   imageCalls.length = 0;
   env.watch.resolve([other]); await idle();
@@ -1111,8 +1365,8 @@ test('inline image and Markdown watch refreshes defer during held/settled Select
 });
 
 test('inline image polling skips unchanged remote transfers and checking performs no image I/O', async () => {
-  const { env, images, imageCalls } = rasterFake({ location: { cwd: '/work', on: 'ssh', space: 'remote-inline' } });
-  const { h, idle, file } = env, s = new FileSession();
+  const env = fake({ location: { cwd: '/work', on: 'ssh', space: 'remote-inline' } });
+  const { h, idle, file, images, imageCalls } = env, s = new FileSession();
   const note = '/work/docs/remote.md', path = '/work/docs/swatch.svg';
   file.set(note, '![Swatch](swatch.svg)'); images.set(path, siblingSvg);
   s.syncLocation(h); s.open('docs/remote.md', h); await idle();
@@ -1124,12 +1378,12 @@ test('inline image polling skips unchanged remote transfers and checking perform
   imageCalls.length = 0;
   s.refreshInlineImages(h);
   env.advance(10_000); s.poll(h); await idle();
-  assert.equal(s.inlineViewer(s.file, blocks(s)[0], h), null);
+  assert.equal(s.inlineViewer(s.activeFile().id, blocks(s)[0], h), null);
   assert.deepEqual(imageCalls, []);
 });
 
 test('Filter image hits load their own collapsed parent in natural tree order, independent of the query', async () => {
-  const { env, images } = rasterFake(), { h, idle, fixtures, commands } = env, s = new FileSession();
+  const { h, idle, fixtures, commands, images } = fake(), s = new FileSession();
   fixtures.folders.set('/work', dir(['d', 'gallery'], ['d', 'other'], ['f', 'outside.png']));
   fixtures.folders.set('/work/gallery', dir(['f', 'shot10.png'], ['f', 'shot2.SVG'], ['f', 'notes.md'], ['d', 'shot3.png'], ['f', 'shot1.png']));
   fixtures.folders.set('/work/other', dir(['f', 'shot2.SVG']));
@@ -1141,62 +1395,69 @@ test('Filter image hits load their own collapsed parent in natural tree order, i
   assert.deepEqual(s.browser().rows.map(row => row.path), ['gallery/shot2.SVG', 'other/shot2.SVG']);
   s.open(s.browser().rows[0].path, h); await idle();
   assert.ok(commands.some(c => c.command === 'sh' && c.args.at(-1) === '/work/gallery'));
-  assert.equal(s.context.folders.has('gallery'), false);
-  assert.equal(s.context.entries.has('gallery'), false, 'hidden sibling enumeration does not consume the tree budget');
-  assert.deepEqual(s.imageNavigation(), { index: 2, count: 3, previous: 'gallery/shot1.png', next: 'gallery/shot10.png' });
+  s.setFilter('', h);
+  assert.equal(s.browser().rows.find(row => row.path === 'gallery').open, false, 'sibling enumeration does not expand the folder');
+  assert.equal(s.browser().rows.some(row => row.path.startsWith('gallery/')), false);
+  s.setFilter('shot2', h);
+  assert.deepEqual(s.activeFile().navigation, { index: 2, count: 3, previous: 'gallery/shot1.png', next: 'gallery/shot10.png' });
   assert.equal(s.stepImage(arrowDirection('left'), h), true); await idle();
-  assert.equal(s.file.content.image.format, 'PNG');
+  assert.equal(s.activeFile().image.format, 'PNG');
   assert.equal(s.stepImage(-1, h), false);
   assert.equal(s.stepImage(arrowDirection('right'), h), true); await idle();
-  assert.equal(s.file.content.image.format, 'SVG');
+  assert.equal(s.activeFile().image.format, 'SVG');
   s.toggleView(h); await idle();
-  assert.equal(s.imageNavigation(), null);
+  assert.equal(s.activeFile().navigation, null);
   assert.equal(s.stepImage(1, h), false, 'Source View cannot step');
   s.open('other/shot2.SVG', h); await idle();
-  assert.deepEqual(s.imageNavigation(), { index: 1, count: 1, previous: undefined, next: undefined });
+  assert.deepEqual(s.activeFile().navigation, { index: 1, count: 1, previous: undefined, next: undefined });
   assert.equal(s.stepImage(-1, h), false);
   assert.equal(s.stepImage(1, h), false);
-  s.back(); s.setFilter('', h); s.toggleFolder('gallery', h); await idle();
+  s.back(); s.setFilter('', h);
+  const hiddenListings = commands.filter(c => c.command === 'sh' && c.args.at(-1) === '/work/gallery').length;
+  s.toggleFolder('gallery', h); await idle();
+  assert.equal(commands.filter(c => c.command === 'sh' && c.args.at(-1) === '/work/gallery').length, hiddenListings + 1,
+    'hidden enumeration did not populate the tree cache');
   const paths = s.browser().rows.filter(r => !r.dir && isImage(r.path) && r.path.startsWith('gallery/')).map(r => r.path);
   const listings = commands.filter(c => c.command === 'sh').length;
   s.open(paths[1], h); await idle();
-  assert.deepEqual(s.context.imageDirectory.paths, paths);
+  assert.deepEqual(s.imageViewer('ordered', s.activeFile().id, h).imageNavigation.paths, paths);
   assert.equal(commands.filter(c => c.command === 'sh').length, listings, 'expanded parent uses cached rows');
 });
 
 test('hidden image siblings refresh on local watch; deleting the current file leaves neighbors reachable', async () => {
-  const { env, images } = rasterFake({ watching: true, git: false }), { h, idle, fixtures } = env, s = new FileSession();
+  const env = fake({ watching: true, git: false }), { h, idle, fixtures, images } = env, s = new FileSession();
   const folder = '/work/gallery', png = await imageFixture('png');
   fixtures.folders.set(folder, dir(['f', 'picture2.png']));
   images.set(`${folder}/picture2.png`, png);
   s.syncLocation(h); s.open('gallery/picture2.png', h); await idle();
-  assert.equal(s.imageNavigation().count, 1);
+  assert.equal(s.activeFile().navigation.count, 1);
   fixtures.folders.set(folder, dir(['f', 'picture10.png'], ['f', 'picture1.svg']));
   images.delete(`${folder}/picture2.png`);
   images.set(`${folder}/picture1.svg`, siblingSvg);
   images.set(`${folder}/picture10.png`, png);
   env.watch.resolve([`${folder}/picture2.png`, `${folder}/picture1.svg`]); await idle();
-  assert.match(s.file.content.error, /missing/);
-  assert.deepEqual(s.imageNavigation(), { index: null, count: 2, previous: 'gallery/picture1.svg', next: 'gallery/picture10.png' });
+  assert.match(s.activeFile().error, /missing/);
+  assert.deepEqual(s.activeFile().navigation, { index: null, count: 2, previous: 'gallery/picture1.svg', next: 'gallery/picture10.png' });
   assert.equal(s.stepImage(1, h), true); await idle();
-  assert.equal(s.file.path, 'gallery/picture10.png');
+  assert.equal(s.activeFile().path, 'gallery/picture10.png');
   s.close(); await idle();
 });
 
 test('navigation includes Filter hits beyond the tree cap without expanding the tree limit', async () => {
-  const { env, images } = rasterFake(), { h, idle, fixtures, commands } = env, s = new FileSession();
+  const { h, idle, fixtures, commands, images } = fake(), s = new FileSession();
   fixtures.folders.set('/work', dir(...Array.from({ length: 505 }, (_, i) => ['f', `pic${i}.png`])));
   images.set('/work/pic503.png', await imageFixture('png'));
   s.syncLocation(h); await idle();
   assert.equal(s.browser().rows.length, 500);
   s.open('pic503.png', h); await idle();
-  assert.deepEqual(s.imageNavigation(), { index: 504, count: 505, previous: 'pic502.png', next: 'pic504.png' });
+  assert.deepEqual(s.activeFile().navigation, { index: 504, count: 505, previous: 'pic502.png', next: 'pic504.png' });
   assert.equal(commands.filter(c => c.command === 'sh').at(-1).args.at(-2), 'all');
   assert.equal(s.browser().rows.length, 500);
 });
 
 test('Lightbox steps raster/SVG siblings, resets Fit and pan, toggles compact controls, and syncs its panel', async () => {
-  const { env, images, imageCalls } = rasterFake(), { h, idle, fixtures } = env, s = new FileSession();
+  const { h, idle, fixtures, images, imageCalls } = fake();
+  const pipeline = new ImageAssets(), s = new FileSession(null, undefined, pipeline);
   let shared, publications = 0;
   h.setViewerSelection = update => { shared = JSON.parse(JSON.stringify(update)); publications++; };
   h.viewerSelection = () => shared;
@@ -1205,8 +1466,9 @@ test('Lightbox steps raster/SVG siblings, resets Fit and pan, toggles compact co
   images.set('/work/pic2.svg', siblingSvg);
   images.set('/work/pic10.jpg', await imageFixture('jpg'));
   s.syncLocation(h); s.open('pic1.png', h); await idle();
-  const seed = s.file.content.image, link = s.linkImageViewer('current-viewer', s.file, h);
-  const lb = new LightboxSession({ path: 'pic1.png', imageAsset: seed, imageNavigation: link }, { cache: s.rasterCache });
+  const options = s.imageViewer('current-viewer', s.activeFile().id, h);
+  const seed = options.imageAsset;
+  const lb = new LightboxSession(options, { images: pipeline });
   lb.start(h); await idle();
   const initial = lb.view(h);
   assert.deepEqual(initial.asset, seed);
@@ -1237,15 +1499,15 @@ test('Lightbox steps raster/SVG siblings, resets Fit and pan, toggles compact co
   assert.equal(afterSvg.frame.x, (afterSvg.canvasViewport.width - afterSvg.frame.width) / 2);
   const io = imageCalls.length;
   assert.equal(s.syncImageViewer(h), true); await idle();
-  assert.equal(s.file.path, 'pic2.svg');
-  assert.equal(s.file.mode, 'image');
-  assert.equal(s.file.rasterZoom.isFit, true);
-  assert.deepEqual(s.file.content.image, afterSvg.asset);
+  assert.equal(s.activeFile().path, 'pic2.svg');
+  assert.equal(s.activeFile().mode, 'image');
+  assert.equal(s.imageZoom({ width: 680, height: 457 }).isFit, true);
+  assert.deepEqual(s.activeFile().image, afterSvg.asset);
   assert.equal(imageCalls.length, io, 'no second read or cache publish for a linked panel');
   assert.equal(s.syncImageViewer(h), false);
   assert.equal(lb.step(1, h), true); await idle();
   assert.equal(s.syncImageViewer(h), true);
-  assert.equal(s.file.content.image.format, 'JPEG');
+  assert.equal(s.activeFile().image.format, 'JPEG');
   assert.equal(lb.view(h).navigation.index, 3);
   assert.equal(lb.step(1, h), false);
   assert.equal(publications, 2);
@@ -1253,7 +1515,8 @@ test('Lightbox steps raster/SVG siblings, resets Fit and pan, toggles compact co
 });
 
 test('a slower Lightbox step cannot overwrite a newer one or reopen an SVG after switching to Source View', async () => {
-  const { env, images } = rasterFake(), { h, idle, fixtures } = env, s = new FileSession();
+  const { h, idle, fixtures, images } = fake();
+  const pipeline = new ImageAssets(), s = new FileSession(null, undefined, pipeline);
   fixtures.folders.set('/work', dir(['f', 'pic1.png'], ['f', 'pic2.png'], ['f', 'pic3.svg']));
   const png = await imageFixture('png');
   images.set('/work/pic1.png', png);
@@ -1263,11 +1526,10 @@ test('a slower Lightbox step cannot overwrite a newer one or reopen an SVG after
   h.setViewerSelection = change => publications.push(change);
   h.viewerSelection = () => publications.at(-1);
   s.syncLocation(h); s.open('pic1.png', h); await idle();
-  const link = s.linkImageViewer('rapid-step', s.file, h);
-  const lb = new LightboxSession({ path: 'pic1.png', imageAsset: s.file.content.image, imageNavigation: link }, { cache: s.rasterCache });
-  const stat = h.rasterStat;
+  const lb = new LightboxSession(s.imageViewer('rapid-step', s.activeFile().id, h), { images: pipeline });
+  const stat = h.image.stat;
   let unblock;
-  h.rasterStat = async (...args) => {
+  h.image.stat = async (...args) => {
     if (args[0] === '/work/pic2.png' && !unblock) await new Promise(r => { unblock = r; });
     return stat(...args);
   };
@@ -1285,7 +1547,7 @@ test('a slower Lightbox step cannot overwrite a newer one or reopen an SVG after
   assert.equal(lb.step(-1, h), true); await idle();
   assert.equal(publications.at(-1).path, 'pic2.png');
   assert.equal(s.syncImageViewer(h), false);
-  assert.equal(s.file.mode, 'source');
+  assert.equal(s.activeFile().mode, 'source');
   s.toggleView(h); await idle();
   assert.equal(s.syncImageViewer(h), false, 'restoring Preview does not revive the old link');
   lb.close();
@@ -1293,7 +1555,8 @@ test('a slower Lightbox step cannot overwrite a newer one or reopen an SVG after
 
 test('Lightbox polls a remote parent and ignores late or foreign viewer selections', async () => {
   const location = { cwd: '/remote/work', on: 'ssh', space: 'remote' };
-  const { env, images } = rasterFake({ location, git: false }), { h, idle, fixtures, commands } = env, s = new FileSession();
+  const env = fake({ location, git: false }), { h, idle, fixtures, commands, images } = env;
+  const pipeline = new ImageAssets(), s = new FileSession(null, undefined, pipeline);
   const folder = '/remote/work/gallery';
   fixtures.folders.set(folder, dir(['f', 'pic1.png'], ['f', 'pic2.svg']));
   images.set(`${folder}/pic1.png`, await imageFixture('png'));
@@ -1302,8 +1565,8 @@ test('Lightbox polls a remote parent and ignores late or foreign viewer selectio
   h.setViewerSelection = update => { shared = update; publications++; };
   h.viewerSelection = () => shared;
   s.syncLocation(h); s.open('gallery/pic1.png', h); await idle();
-  const link = s.linkImageViewer('remote-viewer', s.file, h);
-  const lb = new LightboxSession({ path: 'gallery/pic1.png', imageAsset: s.file.content.image, imageNavigation: link }, { cache: s.rasterCache });
+  const options = s.imageViewer('remote-viewer', s.activeFile().id, h), link = options.imageNavigation;
+  const lb = new LightboxSession(options, { images: pipeline });
   lb.start(h); await idle();
   assert.equal(lb.view(h).navigation.count, 2);
   fixtures.folders.set(folder, dir(['f', 'pic1.png'], ['f', 'pic3.svg']));
@@ -1311,7 +1574,7 @@ test('Lightbox polls a remote parent and ignores late or foreign viewer selectio
   env.advance(10_000); lb.poll(h); s.poll(h); await idle();
   assert.ok(commands.filter(c => c.command === 'sh' && c.args.at(-1) === folder).every(c => c.opts.on === 'ssh'));
   assert.equal(lb.view(h).navigation.next, 'gallery/pic3.svg');
-  assert.equal(s.imageNavigation().next, 'gallery/pic3.svg');
+  assert.equal(s.activeFile().navigation.next, 'gallery/pic3.svg');
   shared = { token: 'foreign-viewer', key: link.key, path: 'gallery/pic3.svg', content: { error: 'unrelated' } };
   assert.equal(s.syncImageViewer(h), false);
   shared = { ...shared, token: link.token, path: 'other/pic3.svg' };
@@ -1322,9 +1585,9 @@ test('Lightbox polls a remote parent and ignores late or foreign viewer selectio
   assert.equal(lb.step(1, h), false);
   env.checking(false);
   h.viewerSelection = () => shared;
-  const stat = h.rasterStat;
+  const stat = h.image.stat;
   let unblock;
-  h.rasterStat = async (...args) => { await new Promise(r => { unblock = r; }); return stat(...args); };
+  h.image.stat = async (...args) => { await new Promise(r => { unblock = r; }); return stat(...args); };
   assert.equal(lb.zoom('in'), true);
   assert.equal(lb.step(1, h), true);
   await turn();
@@ -1342,23 +1605,23 @@ test('Lightbox polls a remote parent and ignores late or foreign viewer selectio
   s.syncLocation(h);
   assert.equal(lb.view(h).navigation, null);
   assert.equal(lb.view(h).isFit, false, 'stale step after space change cannot reset zoom');
-  assert.equal(s.file, null);
-  h.rasterStat = stat;
+  assert.equal(s.activeFile(), null);
+  h.image.stat = stat;
   env.move(location); s.syncLocation(h); await idle();
-  assert.equal(s.file.path, 'gallery/pic1.png');
+  assert.equal(s.activeFile().path, 'gallery/pic1.png');
   assert.equal(s.syncImageViewer(h), false, 'returning to a space cannot replay an old viewer selection');
   lb.close();
 });
 
 test('a queued Lightbox refresh waits until the window is active again', async () => {
   const location = { cwd: '/work', on: 'ssh', space: 'remote' };
-  const { env, images } = rasterFake({ location, git: false }), { h, idle, fixtures, commands } = env;
-  const s = new FileSession(), folder = '/work/gallery', path = 'gallery/pic1.png';
+  const env = fake({ location, git: false }), { h, idle, fixtures, commands, images } = env;
+  const pipeline = new ImageAssets(), s = new FileSession(null, undefined, pipeline);
+  const folder = '/work/gallery', path = 'gallery/pic1.png';
   fixtures.folders.set(folder, dir(['f', 'pic1.png']));
   images.set('/work/' + path, await imageFixture('png'));
   s.tick(h); s.open(path, h); await idle();
-  const lb = new LightboxSession({ path, imageAsset: s.file.content.image, imageNavigation: s.linkImageViewer('active-only', s.file, h) },
-    { cache: s.rasterCache });
+  const lb = new LightboxSession(s.imageViewer('active-only', s.activeFile().id, h), { images: pipeline });
   const exec = h.exec;
   let unblock;
   h.exec = async (...args) => {
@@ -1380,110 +1643,114 @@ test('a queued Lightbox refresh waits until the window is active again', async (
 });
 
 test('image zoom opens at min(Fit, 100%), has its own controls and does not change Markdown zoom', async () => {
-  const { env, images } = rasterFake(), { h, idle } = env, s = new FileSession('145');
+  const { h, idle, images } = fake(), s = new FileSession('145');
   images.set('/work/sample.png', await imageFixture('png'));
   s.tick(h); s.open('sample.png', h); await idle();
-  const asset = s.file.content.image, zoom = s.file.rasterZoom;
   const wide = { width: 500, height: 500 }, narrow = { width: 37, height: 29 };
-  assert.equal(zoom.percent(asset, wide), 100);
-  assert.equal(zoom.percent(asset, narrow), 15);
-  zoom.change('in', asset, narrow);
-  assert.equal(zoom.percent(asset, narrow), 18.75);
-  zoom.change('in', asset, narrow);
-  assert.equal(zoom.percent(asset, narrow), 23.4375);
-  zoom.change('out', asset, narrow);
-  assert.equal(zoom.percent(asset, narrow), 18.75);
-  zoom.change('scale', asset, narrow, 0.01);
-  assert.equal(zoom.percent(asset, narrow), 15);
-  assert.equal(zoom.isFit, true);
-  zoom.change('scale', asset, narrow, 1.1);
-  assert.equal(zoom.percent(asset, narrow), 16.5);
-  assert.equal(zoom.isFit, false);
-  zoom.change('scale', asset, narrow, 1e6);
-  assert.equal(zoom.percent(asset, wide), 500);
-  zoom.change('scale', asset, wide, 0.01);
-  assert.equal(zoom.percent(asset, wide), 25);
-  zoom.change('fit', asset, narrow);
-  assert.equal(zoom.percent(asset, narrow), 15);
-  zoom.change('reset', asset, narrow);
-  assert.equal(zoom.percent(asset, narrow), 100);
-  assert.equal(zoom.isFit, false);
-  zoom.change('fit', asset, wide);
-  assert.equal(zoom.percent(asset, wide), 100, 'Fit must not upscale small icons');
-  assert.equal(zoom.isFit, true);
+  assert.equal(s.imageZoom(wide).percent, 100);
+  assert.equal(s.imageZoom(narrow).percent, 15);
+  s.zoomImage('in', narrow);
+  assert.equal(s.imageZoom(narrow).percent, 18.75);
+  s.zoomImage('in', narrow);
+  assert.equal(s.imageZoom(narrow).percent, 23.4375);
+  s.zoomImage('out', narrow);
+  assert.equal(s.imageZoom(narrow).percent, 18.75);
+  s.zoomImage('scale', narrow, 0.01);
+  assert.equal(s.imageZoom(narrow).percent, 15);
+  assert.equal(s.imageZoom(narrow).isFit, true);
+  s.zoomImage('scale', narrow, 1.1);
+  assert.equal(s.imageZoom(narrow).percent, 16.5);
+  assert.equal(s.imageZoom(narrow).isFit, false);
+  s.zoomImage('scale', narrow, 1e6);
+  assert.equal(s.imageZoom(wide).percent, 500);
+  s.zoomImage('scale', wide, 0.01);
+  assert.equal(s.imageZoom(wide).percent, 25);
+  s.zoomImage('fit', narrow);
+  assert.equal(s.imageZoom(narrow).percent, 15);
+  s.zoomImage('reset', narrow);
+  assert.equal(s.imageZoom(narrow).percent, 100);
+  assert.equal(s.imageZoom(narrow).isFit, false);
+  s.zoomImage('fit', wide);
+  assert.equal(s.imageZoom(wide).percent, 100, 'Fit must not upscale small icons');
+  assert.equal(s.imageZoom(wide).isFit, true);
   assert.equal(s.previewZoom, 145);
 });
 
 test('preflights raster byte limits on the right machine and chunks local sandbox fallbacks', async () => {
-  const { env, images, imageCalls, outsideHome } = rasterFake(), { h, idle, move } = env, s = new FileSession();
+  const { h, idle, move, images, imageCalls, outsideHome } = fake(), s = new FileSession();
   images.set('/work/big.png', { length: 11 * MiB });
   s.tick(h); s.open('big.png', h); await idle();
-  assert.match(s.file.content.error, /11.0 MiB.*limit 10.0 MiB/);
+  assert.match(s.activeFile().error, /11.0 MiB.*limit 10.0 MiB/);
   assert.deepEqual(imageCalls.splice(0), [['stat', '/work/big.png', null]]);
   outsideHome();
   const png = await imageFixture('png');
   const large = new Uint8Array(10 * MiB); large.set(png);
   images.set('/work/large.png', large);
   s.open('large.png', h); await idle();
-  assert.equal(s.file.content.image.size, 10 * MiB);
+  assert.equal(s.activeFile().image.size, 10 * MiB);
   assert.deepEqual(imageCalls.splice(0).filter(([op]) => op === 'chunk').map(c => c.slice(2)),
     [[null, 0, 3], [null, 3 * MiB, 3], [null, 6 * MiB, 3], [null, 9 * MiB, 1]]);
   move({ cwd: '/remote', on: 'host-a', space: 'host-a/one' });
   images.set('/remote/big.png', { length: 6 * MiB });
   s.syncLocation(h); s.open('big.png', h); await idle();
-  assert.match(s.file.content.error, /6.0 MiB.*limit 5.0 MiB/);
+  assert.match(s.activeFile().error, /6.0 MiB.*limit 5.0 MiB/);
   assert.deepEqual(imageCalls.splice(0), [['stat', '/remote/big.png', 'host-a']]);
   const remote = new Uint8Array(5 * MiB); remote.set(png);
   images.set('/remote/remote file.png', remote);
   s.open('remote file.png', h); await idle();
-  assert.equal(s.file.content.image.size, 5 * MiB);
+  assert.equal(s.activeFile().image.size, 5 * MiB);
   assert.deepEqual(imageCalls.filter(([op]) => op === 'stat' || op === 'chunk' || op === 'local-read'),
     [['stat', '/remote/remote file.png', 'host-a'], ['chunk', '/remote/remote file.png', 'host-a', 0, 5]]);
 });
 
 test('unchanged SSH image polls only stat and check cache residency; same-byte touches and edits update the stamp', async () => {
-  const { env, images, stamps, imageCalls } = rasterFake({ location: { cwd: '/work', on: 'ssh', space: 'ssh/one' } });
-  const { h, idle, advance } = env, s = new FileSession();
+  const { h, idle, advance, images, stamps, binary, imageCalls } = fake({ location: { cwd: '/work', on: 'ssh', space: 'ssh/one' } });
+  const s = new FileSession();
   const path = '/work/sample.png', png = await imageFixture('png');
   images.set(path, Buffer.concat([png, Buffer.from('a')]));
   s.tick(h); s.open('sample.png', h); await idle();
-  const original = s.file.content, stat = ['stat', path, 'ssh'];
+  const original = s.activeFile(), stat = ['stat', path, 'ssh'];
   imageCalls.length = 0;
   const poll = async () => { advance(10_001); s.poll(h); await idle(); };
   await poll();
-  assert.deepEqual(imageCalls.splice(0), [stat, ['cache-exists']], 'no binary transfer, hash, or cache writes');
-  assert.equal(s.file.content, original);
+  assert.deepEqual(imageCalls.splice(0), [stat, ['cache-exists']], 'no binary transfer or cache writes');
+  assert.deepEqual(s.activeFile(), original);
 
   stamps.set(path, 'touched');
   await poll();
-  assert.deepEqual(imageCalls.splice(0), [stat, ['chunk', path, 'ssh', 0, 1], ['hash'], ['cache-exists']]);
-  assert.equal(s.file.content.image.path, original.image.path);
+  assert.deepEqual(imageCalls.splice(0), [stat, ['chunk', path, 'ssh', 0, 1], ['cache-exists']], 'a same-byte touch reuses the resident asset');
+  assert.equal(s.activeFile().image.path, original.image.path);
   await poll();
   assert.deepEqual(imageCalls.splice(0), [stat, ['cache-exists']], 'record the new stamp even when the hash was unchanged');
 
   stamps.set(path, 'edited');
   images.set(path, Buffer.concat([png, Buffer.from('b')]));
   await poll();
-  assert.equal(s.file.content.image.size, original.image.size);
-  assert.notEqual(s.file.content.image.path, original.image.path);
-  assert.deepEqual(imageCalls.slice(0, 3), [stat, ['chunk', path, 'ssh', 0, 1], ['hash']]);
+  assert.equal(s.activeFile().image.size, original.image.size);
+  assert.notEqual(s.activeFile().image.path, original.image.path);
+  const name = s.activeFile().image.path.split('/').at(-1);
+  assert.deepEqual(imageCalls, [stat, ['chunk', path, 'ssh', 0, 1], ['list'], ['write', name]]);
+  assert.deepEqual(Buffer.from(binary.get(name)), images.get(path), 'the new cache path contains the edited bytes');
 });
 
-test('JPEG metadata scan includes an EOI at the first scanner position', () => {
+test('JPEG metadata scan includes an EOI at the first scanner position', async () => {
+  const { h, images } = fake(), assets = new ImageAssets();
   const boundary = Buffer.from([
     0xff, 0xd8, 0xff, 0xc0, 0, 8, 8, 0, 6, 0, 9, 0,
     0xff, 0xda, 0, 2, 0xff, 0xd9,
   ]);
-  const { width, height } = rasterMetadata(boundary, 'marker-boundary.jpg');
-  assert.deepEqual([width, height], [9, 6]);
+  images.set('/work/marker-boundary.jpg', boundary);
+  const { image, error } = await assets.load(h, h.location(), 'marker-boundary.jpg');
+  assert.equal(error, undefined);
+  assert.deepEqual([image.width, image.height], [9, 6]);
 });
 
 test('image live reload mounts only published cache files and reports missing or corrupt replacements', async () => {
-  const { env, images, binary, imageCalls, blockWrites } = rasterFake({ watching: true }), { h, idle } = env, s = new FileSession();
+  const env = fake({ watching: true }), { h, idle, images, binary, imageCalls, blockWrites } = env, s = new FileSession();
   const path = '/work/sample.png', original = await imageFixture('png');
   images.set(path, original);
   s.tick(h); s.open('sample.png', h); await idle();
-  const first = s.file.content.image.path;
+  const first = s.activeFile().image.path;
   imageCalls.length = 0;
   env.watch.resolve([path]); await idle();
   assert.deepEqual(imageCalls, [['stat', path, null], ['cache-exists']], 'unchanged watch events skip local binary reads too');
@@ -1493,43 +1760,42 @@ test('image live reload mounts only published cache files and reports missing or
   env.watch.resolve([path]);
   for (let i = 0; i < 200 && !release; i++) await turn();
   assert.ok(release);
-  assert.equal(s.file.content.image.path, first, 'old image stays mounted until cache write completes');
+  assert.equal(s.activeFile().image.path, first, 'old image stays mounted until cache write completes');
   release(); blockWrites(null); await idle();
-  assert.notEqual(s.file.content.image.path, first);
-  assert.ok(binary.has(s.file.content.image.path.split('/').at(-1)));
+  assert.notEqual(s.activeFile().image.path, first);
+  assert.ok(binary.has(s.activeFile().image.path.split('/').at(-1)));
   const corrupt = Buffer.from(original); corrupt[30] ^= 1;
   images.set(path, corrupt);
   env.watch.resolve([path]); await idle();
-  assert.match(s.file.content.error, /Corrupted.*239 B/);
+  assert.match(s.activeFile().error, /Corrupted.*239 B/);
   images.delete(path); env.watch.resolve([path]); await idle();
-  assert.match(s.file.content.error, /missing/);
+  assert.match(s.activeFile().error, /missing/);
   s.close();
 });
 
 for (const [count, bytes] of [[64, 1024], [10, 10 * MiB]]) test(`raster cache evicts the oldest file to enforce the ${count === 64 ? 'count' : 'byte'} limit`, async () => {
-  const { env, images, binary, imageCalls } = rasterFake(), { h, idle } = env, s = new FileSession();
+  const { h, idle, images, binary, imageCalls } = fake(), s = new FileSession();
   const names = Array.from({ length: count }, (_, i) => `${2000 + i}-${bytes}-${i.toString(16).padStart(64, '0')}.png`);
   for (const name of names) binary.set(name, null);
   images.set('/work/sample.png', await imageFixture('png'));
   s.tick(h); s.open('sample.png', h); await idle();
-  assert.ok(s.file.content.image);
+  assert.ok(s.activeFile().image);
   assert.deepEqual(imageCalls.filter(([op]) => op === 'remove'), [['remove', names[0]]]);
   assert.equal(binary.size, count);
   assert.ok([...binary.keys()].reduce((n, name) => n + Number(name.split('-')[1]), 0) <= 100 * MiB);
 });
 
 for (const stamp of ['first', 'touched']) test(`image reload republishes an evicted cache file with a ${stamp === 'first' ? 'matching' : 'changed'} stamp`, async () => {
-  const { env, images, stamps, binary } = rasterFake();
-  const { h, idle, advance } = env, s = new FileSession();
+  const { h, idle, advance, images, stamps, binary } = fake(), s = new FileSession();
   const path = '/work/sample.png', png = await imageFixture('png');
   images.set(path, png);
   s.tick(h); s.open('sample.png', h); await idle();
-  const original = s.file.content.image, name = original.path.split('/').at(-1);
+  const original = s.activeFile().image, name = original.path.split('/').at(-1);
   assert.ok(binary.delete(name), 'simulate eviction by another preview');
   stamps.set(path, stamp);
 
   advance(10_001); s.poll(h); await idle();
-  const restored = s.file.content.image;
+  const restored = s.activeFile().image;
   assert.equal(restored.hash, original.hash);
   assert.equal(restored.stamp, stamp);
   assert.notEqual(restored.path, original.path, 'use a new path if native decoding already missed the old one');
@@ -1537,7 +1803,7 @@ for (const stamp of ['first', 'touched']) test(`image reload republishes an evic
 });
 
 test('standalone SVGs use author colors, normalized dimensions and independent image zoom', async () => {
-  const { env, images, binary } = rasterFake(), { h, idle, palette, actions } = env, s = new FileSession('130');
+  const { h, idle, palette, actions, images, binary } = fake(), s = new FileSession('130');
   s.tick(h); await idle();
   const paint = `<style>rect { fill: #16a8dd }</style><rect width="100" height="40" stroke="#f05522"/>`;
   const cases = [
@@ -1551,8 +1817,8 @@ test('standalone SVGs use author colors, normalized dimensions and independent i
     const path = `cover-${i}.svg`, text = `<?xml version="1.0"?>\n<!-- viewport -->\n<svg ${attrs}>${paint}</svg>`;
     images.set(`/work/${path}`, Buffer.from(text));
     s.open(path, h); await idle();
-    assert.equal(s.file.mode, 'image');
-    const { image, error } = s.file.content;
+    assert.equal(s.activeFile().mode, 'image');
+    const { image, error } = s.activeFile();
     assert.ok(image, error);
     assert.deepEqual([image.width, image.height, image.format, image.size], [width, height, 'SVG', Buffer.byteLength(text)]);
     assert.match(image.path, /^data\/file-enhance-md\/images\/.*\.svg$/);
@@ -1561,75 +1827,97 @@ test('standalone SVGs use author colors, normalized dimensions and independent i
     assert.match(cached, new RegExp(`height=['\"]${height}['\"]`));
     assert.ok(cached.includes(paint), 'not a themed or reserialized diagram');
     assert.match(cached, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
-    assert.equal(s.file.rasterZoom.percent(image, { width: 800, height: 500 }), 100);
+    assert.equal(s.imageZoom({ width: 800, height: 500 }).percent, 100);
   }
   palette(light);
-  const image = s.file.content.image, viewport = { width: 800, height: 500 };
-  s.file.rasterZoom.change('in', image, viewport);
-  assert.equal(s.file.rasterZoom.percent(image, viewport), 125);
+  const image = s.activeFile().image, viewport = { width: 800, height: 500 };
+  assert.equal(s.zoomImage('in', viewport), true);
+  assert.equal(s.imageZoom(viewport).percent, 125);
   assert.equal(s.previewZoom, 130);
   s.prepareGraphics(h);
-  assert.equal(s.file.content.image.path, image.path);
+  assert.equal(s.activeFile().image.path, image.path);
   s.dispatch(h, 'insert'); s.dispatch(h, 'copy');
   assert.deepEqual(actions.slice(0, 3), [['clipboard', '@cover-4.svg'], ['terminal.paste'], ['clipboard', '@cover-4.svg']]);
 });
 
+test('SVG preview hashes the original bytes and caches UTF-8 without changing Unicode artwork', async () => {
+  const { h, idle, images, binary } = fake(), s = new FileSession();
+  const artwork = '<svg width="40" height="20"><text x="2" y="12">图 🐈</text></svg>';
+  const source = `\ufeff${artwork}`;
+  images.set('/work/utf8.svg', Buffer.from(source, 'utf8'));
+  images.set('/work/utf16.svg', Buffer.from(source, 'utf16le'));
+  s.syncLocation(h);
+  let cachePath;
+  for (const path of ['utf8.svg', 'utf16.svg']) {
+    s.open(path, h); await idle();
+    const { image, error } = s.activeFile();
+    assert.ok(image, error);
+    assert.equal(image.hash, createHash('sha256').update(images.get(`/work/${path}`)).digest('hex'));
+    const cached = binary.get(image.path.split('/').at(-1));
+    assert.match(cached.toString('utf8'), /<text x="2" y="12">图 🐈<\/text>/);
+    if (cachePath) assert.equal(image.path, cachePath, 'both encodings normalize to the same cached bytes');
+    cachePath = image.path;
+    s.toggleView(h); await idle();
+    assert.equal(s.activeFile().text, source);
+  }
+});
+
 test('standalone SVG previews strip public DOCTYPEs without changing author colors or source', async () => {
-  const { env, images, binary } = rasterFake(), { h, idle } = env, s = new FileSession();
+  const { h, idle, images, binary } = fake(), s = new FileSession();
   const paint = '<rect width="32" height="16" fill="#16a8dd" stroke="#f05522"/>';
   const source = `<?xml version="1.0"?>\n<!-- Generated by Graphviz -->\n<!DOCTYPE svg PUBLIC
     '-//W3C//DTD SVG 1.1//EN' 'http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd'>\n<svg viewBox="0 0 32 16">${paint}</svg>`;
   images.set('/work/export.svg', Buffer.from(source));
   s.tick(h); s.open('export.svg', h); await idle();
-  const { image, error } = s.file.content;
+  const { image, error } = s.activeFile();
   assert.ok(image, error);
   assert.deepEqual([image.width, image.height, image.size], [32, 16, Buffer.byteLength(source)]);
   const cached = binary.get(image.path.split('/').at(-1)).toString();
   assert.doesNotMatch(cached, /<!DOCTYPE|svg11\.dtd/);
   assert.ok(cached.includes(paint));
   s.toggleView(h); await idle();
-  assert.equal(s.file.content.text, source);
+  assert.equal(s.activeFile().text, source);
 });
 
 test('SVG DOCTYPEs with internal subsets are rejected without blocking Source View', async () => {
-  const { env, images, binary } = rasterFake(), { h, idle } = env, s = new FileSession();
+  const { h, idle, images, binary } = fake(), s = new FileSession();
   s.tick(h); await idle();
   for (const declaration of ['<!DOCTYPE svg [<!ENTITY paint "red">]>',
     '<!DOCTYPE svg SYSTEM "svg11.dtd" []>']) {
     const source = `${declaration}\n<svg><rect width="32" height="16" fill="red"/></svg>`;
     images.set('/work/subset.svg', Buffer.from(source));
     s.open('subset.svg', h); await idle();
-    assert.match(s.file.content.error, /internal DTD subset/);
+    assert.match(s.activeFile().error, /internal DTD subset/);
     assert.equal(binary.size, 0);
     s.toggleView(h); await idle();
-    assert.equal(s.file.mode, 'source');
-    assert.equal(s.file.content.text, source);
+    assert.equal(s.activeFile().mode, 'source');
+    assert.equal(s.activeFile().text, source);
   }
 });
 
 test('SVG Source View shows the untouched XML and uses exact line-scoped Selection References', async () => {
-  const { env, images } = rasterFake(), { h, idle, actions } = env, s = new FileSession();
+  const { h, idle, actions, images } = fake(), s = new FileSession();
   const listed = ['<?xml version="1.0"?>', '<svg viewBox="0 0 10 10">', '  <rect width="10" height="10" fill="red"/>', '</svg>'];
   const source = listed.join('\r\n');
   images.set('/work/cover.svg', Buffer.from(source));
   s.tick(h); s.open('cover.svg', h); await idle();
-  const original = s.file.content.image.path;
+  const original = s.activeFile().image.path;
   s.toggleView(h); await idle();
-  assert.equal(s.file.mode, 'source');
-  assert.equal(s.file.content.syntax, 'html');
-  assert.equal(s.file.content.text, source);
-  const start = s.file.content.editorText.indexOf(listed[2]);
+  assert.equal(s.activeFile().mode, 'source');
+  assert.equal(s.activeFile().editor.syntax, 'html');
+  assert.equal(s.activeFile().text, source);
+  const start = s.activeFile().editor.value.indexOf(listed[2]);
   s.selectSource({ start, end: start + listed[2].length }, h);
   const reference = `@cover.svg:3\n\n\`\`\`xml\n${listed[2]}\n\`\`\``;
   s.dispatch(h, 'copy');
   assert.deepEqual(actions[0], ['clipboard', reference]);
   s.toggleView(h); await idle();
-  assert.equal(s.file.content.image.path, original);
+  assert.equal(s.activeFile().image.path, original);
   assert.equal(s.reference().text, '@cover.svg');
 });
 
 test('SVG errors leave Source View available, including a bounded prefix of oversized remote files', async () => {
-  const { env, images, imageCalls, binary } = rasterFake(), { h, idle, move } = env, s = new FileSession();
+  const { h, idle, move, images, imageCalls, binary } = fake(), s = new FileSession();
   const viewport = 'viewBox="0 0 10 10"';
   for (const [text, error] of [
     ['<svg><path></svg>', /Malformed SVG/],
@@ -1641,9 +1929,9 @@ test('SVG errors leave Source View available, including a bounded prefix of over
   ]) {
     images.set('/work/bad.svg', Buffer.from(text));
     s.tick(h); s.open('bad.svg', h); await idle();
-    assert.match(s.file.content.error, error);
+    assert.match(s.activeFile().error, error);
     s.toggleView(h); await idle();
-    assert.equal(s.file.content.text, text);
+    assert.equal(s.activeFile().text, text);
   }
   assert.equal(binary.size, 0);
   move({ cwd: '/remote', on: 'ssh-sample', space: 'ssh-sample/1' });
@@ -1651,47 +1939,47 @@ test('SVG errors leave Source View available, including a bounded prefix of over
   large.write('<svg><rect fill="orange"/>');
   images.set('/remote/big.svg', large);
   s.syncLocation(h); s.open('big.svg', h); await idle();
-  assert.match(s.file.content.error, /6.0 MiB.*limit 5.0 MiB/);
+  assert.match(s.activeFile().error, /6.0 MiB.*limit 5.0 MiB/);
   imageCalls.length = 0;
   s.toggleView(h); await idle();
-  assert.equal(s.file.mode, 'source');
-  assert.match(s.file.content.text, /^<svg><rect fill="orange"/);
-  assert.equal(s.file.content.prefix, true);
+  assert.equal(s.activeFile().mode, 'source');
+  assert.match(s.activeFile().text, /^<svg><rect fill="orange"/);
+  assert.equal(s.activeFile().banner, 'Large SVG · showing the beginning of the source.');
   assert.deepEqual(imageCalls, [['stat', '/remote/big.svg', 'ssh-sample'], ['chunk', '/remote/big.svg', 'ssh-sample', 0, 1]]);
   assert.equal(binary.size, 0);
 });
 
 test('open SVG refreshes its Preview and Source View without discarding a Source Selection', async () => {
-  const { env, images, stamps, binary } = rasterFake({ watching: true }), { h, idle } = env, s = new FileSession();
+  const env = fake({ watching: true }), { h, idle, images, stamps, binary } = env, s = new FileSession();
   const path = '/work/drawing.svg';
   const svg = color => `<svg viewBox="0 0 24 12">\n <rect width="24" height="12" fill="${color}"/>\n</svg>`;
   images.set(path, Buffer.from(svg('tomato')));
   s.tick(h); s.open('drawing.svg', h); await idle();
-  const initial = s.file.content.image.path;
+  const initial = s.activeFile().image.path;
   images.set(path, Buffer.from(svg('orange'))); stamps.set(path, 'changed');
   env.watch.resolve([path]); await idle();
-  assert.notEqual(s.file.content.image.path, initial);
+  assert.notEqual(s.activeFile().image.path, initial);
   s.toggleView(h); await idle();
-  assert.equal(s.file.content.text, svg('orange'));
+  assert.equal(s.activeFile().text, svg('orange'));
   s.selectSource({ start: 28, end: 40 }, h);
   images.set(path, Buffer.from(svg('violet'))); stamps.set(path, 'next');
   env.watch.resolve([path]); await idle();
-  assert.equal(s.file.content.text, svg('orange'));
+  assert.equal(s.activeFile().text, svg('orange'));
   s.selectSource({ start: 28, end: 28 }, h);
-  assert.equal(s.file.content.text, svg('violet'));
+  assert.equal(s.activeFile().text, svg('violet'));
   s.toggleView(h); await idle();
-  assert.match(binary.get(s.file.content.image.path.split('/').at(-1)).toString(), /fill="violet"/);
+  assert.match(binary.get(s.activeFile().image.path.split('/').at(-1)).toString(), /fill="violet"/);
   s.close();
 });
 
 test('SVG and raster cache entries share the same oldest-first file limit', async () => {
-  const { env, images, binary, imageCalls } = rasterFake(), { h, idle } = env, s = new FileSession();
+  const { h, idle, images, binary, imageCalls } = fake(), s = new FileSession();
   const names = Array.from({ length: 64 }, (_, i) => `${2000 + i}-239-${i.toString(16).padStart(64, '0')}.${i === 0 ? 'svg' : 'png'}`);
   for (const name of names) binary.set(name, null);
   images.set('/work/cover.svg', Buffer.from('<svg><rect width="16" height="16" fill="gold"/></svg>'));
   s.tick(h); s.open('cover.svg', h); await idle();
-  const { image } = s.file.content;
-  assert.ok(image, s.file.content.error);
+  const { image } = s.activeFile();
+  assert.ok(image, s.activeFile().error);
   const name = image.path.split('/').at(-1), bytes = binary.get(name);
   assert.ok(name.endsWith(`${createHash('sha256').update(bytes).digest('hex')}.svg`));
   assert.deepEqual(imageCalls.filter(([op]) => op === 'remove'), [['remove', names[0]]]);
@@ -1699,7 +1987,7 @@ test('SVG and raster cache entries share the same oldest-first file limit', asyn
 });
 
 test('check mode never reads or writes image data or touches the cache', async () => {
-  const { env, imageCalls } = rasterFake(), { h, idle } = env, s = new FileSession();
+  const env = fake(), { h, idle, imageCalls } = env, s = new FileSession();
   s.tick(h); await idle();
   env.checking(true);
   s.open('sample.png', h); s.open('sample.svg', h); s.poll(h);

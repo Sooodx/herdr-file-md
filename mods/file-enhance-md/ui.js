@@ -1,7 +1,7 @@
 import { Background, div, image, PathBuilder, svg } from 'gpui-kit';
 import { Editor, h_flex, Input, Scrollbar, TextView, v_flex } from 'gpui-base';
 import { fenced } from './core/reference.js';
-import { formatBytes, isImage } from './core/raster.js';
+import { formatBytes, isImage } from './core/image-assets.js';
 import { backdropLabels } from './core/image-backdrop.js';
 import { inlineImageLayout } from './core/inline-images.js';
 
@@ -53,14 +53,13 @@ function treeRow(row, t, click) {
     .when(Boolean(mark), el => el.child(div().text_size(11).text_color(markColor).child(mark)));
 }
 
-export function browser(view, t) {
-  const state = view.session.browser();
+export function browser(view, t, state = view.session.browser()) {
   return v_flex().flex_1().min_h(0)
     .child(h_flex().id('filter-area').mx(8).mb(4).gap(4).items_center().flex_none()
       .on_key_down((e, cx) => { if (e.key === 'escape' && view.filterFocused) { cx.stop_propagation(); view.clearFilter(cx); } })
       .child(Input.new(view.input).h(27).px(8).flex_1().min_w(0).rounded(5).text_size(12).bg(t.background)
         .text_color(t.foreground).border_1().border_color(view.filterFocused ? t.accent : t.border))
-      .when(Boolean(view.session.context?.query), el => el.child(button('filter-clear', '×', t, (_e, cx) => view.clearFilter(cx)))))
+      .when(Boolean(state.query), el => el.child(button('filter-clear', '×', t, (_e, cx) => view.clearFilter(cx)))))
     .child(scrollbars(div().relative().flex_1().min_h(0).min_w(0)
       .child(v_flex().id('file-list').absolute().inset_0().overflow_y_scroll().px(6).pb(6)
         .children(state.rows.map(row => treeRow(row, t, (_e, cx) => view.choose(row, cx))))
@@ -86,8 +85,8 @@ function diagramLayout(asset, width, zoom) {
   return { width: Math.max(width, Math.ceil(asset.width * scale) + 16), scale };
 }
 
-function diagram(view, f, block, t, width, zoom, fontSize) {
-  const asset = f.graphics.get(block.id), sourceMode = f.diagramMode.has(block.id);
+function diagram(view, block, card, t, width, zoom, fontSize) {
+  const { asset, sourceMode } = card;
   const ready = asset?.status === 'graphic';
   const layout = diagramLayout(sourceMode ? null : asset, width, zoom);
   return v_flex().flex_none().w(layout.width).min_w(0).rounded(7).border_1().border_color(t.border).bg(t.background).overflow_hidden()
@@ -96,7 +95,7 @@ function diagram(view, f, block, t, width, zoom, fontSize) {
       .child(button(`diagram-ref-${block.id}`, 'Reference', t, (_e, cx) => view.send(cx, 'insert', block)))
       .child(button(`diagram-copy-${block.id}`, 'Copy', t, (_e, cx) => view.send(cx, 'copy', block)))
       .when(ready, el => el.child(button(`diagram-mode-${block.id}`, sourceMode ? 'Graphic' : 'Source', t, (_e, cx) => {
-        view.session.toggleDiagram(block.id); cx.notify();
+        if (view.session.toggleDiagram(block)) cx.notify();
       })))))
     .when(!asset || asset.notice, el => el.child(label(asset?.notice ?? 'Rendering Mermaid…', t).px(8).py(6)))
     .when(sourceMode || asset?.status === 'fallback', el => el.child(div().px(8).py(4).min_w(0).text_size(fontSize)
@@ -131,8 +130,8 @@ function imageOnBackdrop(asset, width, height, { mode, dark }) {
     .child(image(asset.path).w(width).h(height).flex_none());
 }
 
-function inlineImageCard(view, f, block, t, width, zoom) {
-  const result = f.inline.visible.get(block.path), asset = result?.image;
+function inlineImageCard(view, fileId, block, result, t, width, zoom) {
+  const asset = result?.image;
   const layout = inlineImageLayout(asset, width, zoom);
   const notice = block.error ?? result?.error;
   return v_flex().flex_none().w(layout.width).min_w(0).rounded(7).border_1().border_color(t.border).bg(t.background).overflow_hidden()
@@ -142,64 +141,70 @@ function inlineImageCard(view, f, block, t, width, zoom) {
         .child(button(`inline-ref-${block.id}`, 'Reference', t, (_e, cx) => view.send(cx, 'insert', block), false, true))
         .child(button(`inline-copy-${block.id}`, 'Copy', t, (_e, cx) => view.send(cx, 'copy', block), false, true)))))
     .child(asset ? h_flex().id(`inline-viewer-${block.id}`).w_full().p(8).justify_center().cursor_pointer().hover(s => s.bg(t.hover))
-      .on_click((_e, cx) => view.openInlineImage(f, block, cx))
+      .on_click((_e, cx) => view.openInlineImage(fileId, block, cx))
       .child(imageOnBackdrop(asset, layout.imageWidth, layout.imageHeight, view.imageBackdrop()))
       : label(notice ?? 'Loading image…', t).px(8).py(6));
 }
 
 function rasterBody(view, f, t) {
-  const asset = f.content?.image, size = view.rasterViewport;
+  const asset = f.image, size = view.rasterViewport;
   const viewport = div().id('raster-body').relative().flex_1().min_h(0).overflow_hidden()
     .on_size_change((next, cx) => view.measureRaster(next, cx));
-  const backdrop = view.imageBackdrop(), nav = view.session.imageNavigation();
+  const backdrop = view.imageBackdrop();
   if (asset) {
-    const scale = f.rasterZoom.percent(asset, size) / 100;
+    const scale = view.session.imageZoom(size).percent / 100;
     const width = Math.max(1, asset.width * scale), height = Math.max(1, asset.height * scale);
     const id = `raster-${f.path}`;
     const scroll = zoomGestures(div().id(id).absolute().inset_0().overflow_scroll(),
       (cx, action, amount) => view.setRasterZoom(cx, action, amount));
     const stage = h_flex().w(Math.max(size.width, Math.ceil(width + 24))).h(Math.max(size.height, Math.ceil(height + 24)))
       .items_center().justify_center().child(imageOnBackdrop(asset, width, height, backdrop).id('image-open-viewer')
-        .cursor_pointer().on_click((_e, cx) => view.openImageViewer(f, cx)));
+        .cursor_pointer().on_click((_e, cx) => view.openImageViewer(f.id, cx)));
     scrollbars(viewport.child(scroll.child(stage)), id, true);
-  } else viewport.child(label(f.content?.error ?? 'Loading image…', t).p(12));
+  } else viewport.child(label(f.error ?? 'Loading image…', t).p(12));
   return v_flex().id('raster-preview').flex_1().min_h(0).track_focus(view.imageFocus)
     .on_mouse_down('left', () => view.imageFocus.focus())
     .on_key_down((event, cx) => view.imageKey(event, cx))
     .child(viewport)
     .child(h_flex().flex_none().h(28).px(10).gap(6).items_center().border_t(1).border_color(t.border)
       .child(label(asset ? `${asset.width} × ${asset.height}  ·  ${asset.format}  ·  ${formatBytes(asset.size)}` : '', t).flex_1().min_w(0).truncate())
-      .child(navigationButtons(view, 'panel-nav', nav, t))
+      .child(navigationButtons(view, 'panel-nav', f.navigation, t))
       .child(backdropButton(view, 'image-backdrop', backdrop, t)));
 }
 
 export function fileBody(view, f, t) {
-  if (f.mode === 'raster' || f.mode === 'image') return rasterBody(view, f, t);
-  if (!f.content || f.content.error) return label(f.content?.error ?? 'Loading file…', t).p(12);
+  if (f.isImage) return rasterBody(view, f, t);
+  if (f.error || (!f.editor && !f.document)) return label(f.error ?? 'Loading file…', t).p(12);
   const body = div().id('file-body').flex_1().min_h(0).relative();
-  view.trackSelection(body, f);
-  if (f.mode === 'source') return body.child(div().absolute().inset_0().child(view.editorFor === f && view.editor
+  view.trackSelection(body, f.id);
+  if (f.mode === 'source') return body.child(div().absolute().inset_0().child(view.editorFor === f.id && view.editor
     ? Editor.new(view.editor).size_full().font_family(view.codeFont).text_size(view.codeSize)
     : label('Opening Source View…', t).p(12)));
-  const { frontmatter, blocks } = f.content.document;
+  const { frontmatter, blocks } = f.document;
   const id = `preview-${f.path}`, scale = view.session.previewZoom / 100;
   const width = Math.max(1, view.width - 24), fontSize = 13 * scale;
-  const wide = blocks.some(block => {
-    if (block.kind === 'image') return inlineImageLayout(f.inline.visible.get(block.path)?.image, width, scale).width > width;
-    return block.kind === 'diagram' && !f.diagramMode.has(block.id) && diagramLayout(f.graphics.get(block.id), width, scale).width > width;
+  const cards = blocks.map(block => {
+    if (block.kind === 'diagram') return view.session.diagramCard(block);
+    if (block.kind === 'image') return view.session.inlineImage(block.path);
+    return null;
+  });
+  const wide = blocks.some((block, i) => {
+    const card = cards[i];
+    if (block.kind === 'image') return inlineImageLayout(card?.image, width, scale).width > width;
+    return block.kind === 'diagram' && !card.sourceMode && diagramLayout(card.asset, width, scale).width > width;
   });
   const viewport = v_flex().id(id).absolute().inset_0();
   const content = zoomGestures((wide ? viewport.overflow_scroll() : viewport.overflow_y_scroll()).px(11).pt(6).pb(14)
     .items_start().gap(10).text_size(fontSize), (cx, action, amount) => view.setPreviewZoom(cx, action, amount))
     .when(Boolean(frontmatter), el => el.child(metadata(frontmatter, t, scale).w(width)))
     .when(!blocks.length && !frontmatter, el => el.child(label('Empty Markdown file', t)))
-    .children(blocks.map(block => {
-      if (block.kind === 'diagram') return diagram(view, f, block, t, width, scale, fontSize);
-      if (block.kind === 'image') return inlineImageCard(view, f, block, t, width, scale);
+    .children(blocks.map((block, i) => {
+      if (block.kind === 'diagram') return diagram(view, block, cards[i], t, width, scale, fontSize);
+      if (block.kind === 'image') return inlineImageCard(view, f.id, block, cards[i], t, width, scale);
       // TextView retains the original prose. This mod has no network grant
       // for native Markdown images, and raw HTML remains literal.
       return div().w(width).flex_none().min_w(0).text_size(fontSize).child(TextView.markdown(`preview-${f.path}-${block.id}`, block.text)
-        .text_size(fontSize).raw_html(false).selectable(true).on_selection_change((s, cx) => view.previewSelection(f, block, s, cx)));
+        .text_size(fontSize).raw_html(false).selectable(true).on_selection_change((s, cx) => view.previewSelection(f.id, block, s, cx)));
     }));
   return scrollbars(body.child(content), id, wide);
 }
@@ -261,21 +266,21 @@ function previewZoomButtons(view, t) {
     .child(button('preview-zoom-in', '+', t, adjust('in')));
 }
 
-function rasterZoomButtons(view, f, t) {
+function rasterZoomButtons(view, t) {
   const adjust = action => (_e, cx) => view.setRasterZoom(cx, action);
-  const percent = f.rasterZoom.percentLabel(f.content.image, view.rasterViewport);
+  const { label: percent, isFit } = view.session.imageZoom(view.rasterViewport);
   return h_flex().flex_none().items_center().gap(2)
     .child(button('raster-zoom-out', '−', t, adjust('out')))
-    .child(button('raster-zoom-fit', `${percent}% · Fit`, t, adjust('fit'), f.rasterZoom.isFit))
+    .child(button('raster-zoom-fit', `${percent}% · Fit`, t, adjust('fit'), isFit))
     .child(button('raster-zoom-in', '+', t, adjust('in')))
     .child(button('raster-zoom-reset', '100%', t, adjust('reset')));
 }
 
 export function panel(view, t, bare) {
-  const f = view.session.file, root = view.session.context?.cwd;
-  const preview = f?.mode === 'preview', raster = f?.mode === 'raster' || f?.mode === 'image';
-  const compact = view.width < (raster && f.svg ? 390 : 320);
-  const rasterReady = raster && Boolean(f.content?.image);
+  const f = view.session.activeFile(), browserState = f ? null : view.session.browser();
+  const preview = f?.mode === 'preview', raster = f?.isImage;
+  const compact = view.width < (raster && f.isSvg ? 390 : 320);
+  const rasterReady = raster && Boolean(f.image);
   return v_flex().id('file-enhance-md').size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
     .on_size_change((size, cx) => view.resize(size, cx))
     .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
@@ -284,20 +289,19 @@ export function panel(view, t, bare) {
       .when(Boolean(f), el => el.child(button('files-back', '←', t, (_e, cx) => view.back(cx))))
       .child((bare ? div().font_medium() : div().font_semibold()).flex_none().child('Files'))
       .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim)
-        .child(f?.path ?? root?.split(/[\\/]/).filter(Boolean).at(-1) ?? '')))
+        .child(f?.path ?? browserState?.cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? '')))
     .child(f ? v_flex().flex_1().min_h(0)
       .child(v_flex().flex_none().border_b(1).border_color(t.border)
         .child(h_flex().h(31).flex_none().px(9).gap(4).items_center()
-          .when(f.markdown || f.svg, el => el.child(button('file-view', f.mode === 'source' ? 'Preview' : 'Source View', t, (_e, cx) => view.toggleView(cx))))
-          .when(!f.markdown && !f.svg && (!raster || compact || !rasterReady), el => el.child(label(raster ? 'Image Preview' : 'Source View', t).truncate()))
-          .when(rasterReady && !compact, el => el.child(rasterZoomButtons(view, f, t)))
+          .when(f.canToggleView, el => el.child(button('file-view', f.toggleLabel, t, (_e, cx) => view.toggleView(cx))))
+          .when(!f.canToggleView && (!raster || compact || !rasterReady), el => el.child(label(raster ? 'Image Preview' : 'Source View', t).truncate()))
+          .when(rasterReady && !compact, el => el.child(rasterZoomButtons(view, t)))
           .when(preview && !compact, el => el.child(previewZoomButtons(view, t)))
           .child(div().flex_1().min_w(0))
           .child(button('file-reference', 'Reference', t, (_e, cx) => view.send(cx, 'insert'), true, true))
           .child(button('file-copy', 'Copy', t, (_e, cx) => view.send(cx, 'copy'), false, true)))
         .when(preview && compact, el => el.child(h_flex().h(28).px(9).items_center().child(previewZoomButtons(view, t))))
-        .when(rasterReady && compact, el => el.child(h_flex().h(28).px(9).items_center().child(rasterZoomButtons(view, f, t)))))
-      .when(Boolean(f.content?.prefix || f.content?.truncated), el => el.child(label(f.content.prefix
-        ? 'Large SVG · showing the beginning of the source.' : 'Preview limited to the first 400,000 characters.', t).px(11).py(4)))
-      .child(fileBody(view, f, t)) : browser(view, t));
+        .when(rasterReady && compact, el => el.child(h_flex().h(28).px(9).items_center().child(rasterZoomButtons(view, t)))))
+      .when(Boolean(f.banner), el => el.child(label(f.banner, t).px(11).py(4)))
+      .child(fileBody(view, f, t)) : browser(view, t, browserState));
 }

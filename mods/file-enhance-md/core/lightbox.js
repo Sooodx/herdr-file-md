@@ -1,6 +1,5 @@
 import { DiagramAssets, diagramPalette, matchingPreview } from './diagrams.js';
-import { imagePaths, siblingNavigation } from './raster.js';
-import { loadImagePreview, RasterCache } from './raster-cache.js';
+import { ImageAssets, imagePaths, siblingNavigation } from './image-assets.js';
 import { listDirectory, locationKey, parentFolder, POLL_MS, under } from './workspace.js';
 import { ViewportZoom } from './zoom.js';
 
@@ -23,15 +22,16 @@ function floatingSize(viewport, preferred) {
 // - 'inline-image': Isolated Markdown inline image (no sibling navigation)
 // - 'standalone-image': Panel-linked image with sibling watch, poll, and stepping
 export class LightboxSession {
-  constructor(options = {}, { assets = new DiagramAssets(), cache = new RasterCache(), savedSize = null,
+  constructor(options = {}, { assets = new DiagramAssets(), images = new ImageAssets(), savedSize = null,
       viewport = { width: 1000, height: 760 } } = {}) {
     this.options = options ?? {};
     this.assets = assets;
-    this.cache = cache;
+    this.images = images;
     this.mode = this.options.imageAsset
       ? (this.options.imageNavigation ? 'standalone-image' : 'inline-image')
       : 'diagram';
     this.isImage = this.mode !== 'diagram';
+    this.content = this.isImage ? { image: this.options.imageAsset } : null;
     this.viewport = new ViewportZoom({ capAtActual: this.isImage });
     this.windowSize = null;
     this.canvasViewport = { width: 680, height: 500 - LIGHTBOX_HEADER };
@@ -48,7 +48,6 @@ export class LightboxSession {
       this.parent = parentFolder(link.path);
       this.path = link.path;
       this.paths = [...(link.paths ?? [])];
-      this.content = { image: this.options.imageAsset };
       this.target = null;
       this.pollAt = 0;
       this.refreshing = false;
@@ -67,6 +66,10 @@ export class LightboxSession {
   }
 
   start(host) {
+    if (this.mode === 'inline-image') {
+      this.#startInlineImage(host);
+      return;
+    }
     if (!this.validLocation(host)) return;
     this.refresh(host);
     const location = host.location();
@@ -81,6 +84,22 @@ export class LightboxSession {
         }
       } catch { /* Polling also covers unsupported or ignored watches. */ }
       finally { this.watching = null; }
+    });
+  }
+
+  #startInlineImage(host) {
+    const { imageLocation: location, path } = this.options;
+    if (!location?.cwd) return;
+    const key = locationKey(location), previous = this.content;
+    const current = task => !this.closed && !task.checking() && locationKey(task.location()) === key;
+    if (!current(host)) return;
+    // Paint the Preview seed immediately, then check whether its cache file still exists.
+    host.spawn(async task => {
+      if (!current(task)) return;
+      const next = await this.images.load(task, location, path, previous, { workspaceOnly: true });
+      if (!current(task) || !next || next === previous) return;
+      this.content = next;
+      task.changed();
     });
   }
 
@@ -139,8 +158,7 @@ export class LightboxSession {
   }
 
   activeAsset(target = this.target) {
-    if (this.mode === 'standalone-image') return target ? null : this.content.image;
-    if (this.mode === 'inline-image') return this.options.imageAsset;
+    if (this.isImage) return target ? null : this.content.image;
     return this.diagramState?.asset ?? null;
   }
 
@@ -188,7 +206,7 @@ export class LightboxSession {
           task.changed();
         }
         if (this.target || this.path !== path || this.content !== content) return;
-        const next = await loadImagePreview(task, this.cache, location, path, content);
+        const next = await this.images.load(task, location, path, content);
         if (this.validLocation(task) && !this.target && this.path === path && this.content === content && next &&
             next !== content && (next.image || next.error !== content.error)) {
           this.content = next;
@@ -215,7 +233,7 @@ export class LightboxSession {
     host.spawn(async task => {
       if (this.target !== target) return;
       const previous = this.path === path ? this.content : null;
-      const content = this.validLocation(task) ? await loadImagePreview(task, this.cache, location, path, previous) : null;
+      const content = this.validLocation(task) ? await this.images.load(task, location, path, previous) : null;
       if (this.target !== target) return;
       this.target = null;
       if (!content || !this.validLocation(task)) {
@@ -266,9 +284,9 @@ export class LightboxSession {
     const compact = Boolean(navigation && this.windowSize.width < 460);
     const path = this.mode === 'standalone-image' ? (target?.path ?? this.path) : this.options.path;
     const subtitle = this.isImage ? path : `${path}:${this.options.startLine}–${this.options.endLine}`;
-    const notice = this.mode === 'standalone-image'
-      ? (target ? 'Loading image…' : this.content.error ?? null)
-      : (ready ? null : asset?.notice ?? (this.isImage ? 'Loading image…' : 'Rendering Mermaid…'));
+    let notice = null;
+    if (target) notice = 'Loading image…';
+    else if (!ready) notice = this.isImage ? this.content.error ?? 'Loading image…' : asset?.notice ?? 'Rendering Mermaid…';
     return {
       mode: this.mode,
       windowSize: { ...this.windowSize },

@@ -1,57 +1,50 @@
-import { appHome, checking, closeOverlay, exec, focused, notify, openOverlay, panes, props, readTextFile,
+import { appHome, checking, closeOverlay, exec, focused, notify, openOverlay, panes, readTextFile,
   run, settings, setShared, shared, spaces, terminals, theme, watchFolder, window, writeTextFile } from 'herdr';
 import { DiagramAssets } from './core/diagrams.js';
-import { RasterCache } from './core/raster-cache.js';
+import { ImageAssets } from './core/image-assets.js';
 import { imageBackdropPreference } from './core/image-backdrop.js';
+import { storedPreference } from './core/preferences.js';
 import { locationKey } from './core/workspace.js';
-import { rasterHost } from './raster-host.js';
+import { imageHost } from './image-host.js';
 
 const MOD = 'file-enhance-md';
 const PREVIEW_ZOOM_KEY = 'preview.zoom.percent';
 const WINDOW_SIZE_KEY = 'file-enhance-md.diagram-window.size';
 const VIEWER_SELECTION_KEY = 'file-enhance-md.image.viewer-selection';
 const assetsKey = Symbol.for('file-enhance-md.diagramAssets.v2');
+const imageCacheLeaseKey = Symbol.for('file-enhance-md.imageCacheLease.v1');
+let imageAssets;
 
-export const imageBackdrop = imageBackdropPreference({ checking, shared, setShared,
-  readLocal: key => localStorage.getItem(key), writeLocal: (key, value) => localStorage.setItem(key, value) });
+/** @type {Parameters<typeof storedPreference>[0]} */
+const preferenceStorage = {
+  checking, shared, setShared,
+  readLocal: key => localStorage.getItem(key), writeLocal: (key, value) => localStorage.setItem(key, value),
+};
+export const imageBackdrop = imageBackdropPreference(preferenceStorage);
+// localStorage is scoped by props. The shared copy lets the next Lightbox
+// inherit dimensions even when its content props are different.
+const lightboxSize = storedPreference(preferenceStorage, WINDOW_SIZE_KEY, {
+  acceptShared: Boolean, decode: JSON.parse, encode: JSON.stringify,
+});
+const previewZoom = storedPreference(preferenceStorage, PREVIEW_ZOOM_KEY, { encode: String });
+export const { get: loadLightboxWindowSize, set: saveLightboxWindowSize } = lightboxSize;
+export const { get: loadPreviewZoom, set: savePreviewZoom } = previewZoom;
 
 export function sharedDiagramAssets() {
   return checking() ? undefined : (globalThis[assetsKey] ??= new DiagramAssets());
 }
 
-export function sharedRasterCache() {
-  const key = Symbol.for('file-enhance-md.rasterCache.v1');
-  return checking() ? undefined : (globalThis[key] ??= new RasterCache());
+export function sharedImageAssets() {
+  if (checking()) return undefined;
+  // A reload gets new methods, but must still wait for the previous cache writer.
+  const lease = globalThis[imageCacheLeaseKey] ??= { job: null };
+  return imageAssets ??= new ImageAssets(lease);
 }
 
 export function appViewport(zoom) {
   const viewport = globalThis.window?.viewport_size?.();
   return viewport?.width && viewport.height ? { width: viewport.width / zoom, height: viewport.height / zoom }
     : { width: 1000, height: 760 };
-}
-
-export function loadLightboxWindowSize() {
-  if (checking()) return null;
-  // localStorage is scoped by props. The shared copy lets the next diagram
-  // inherit the window dimensions even though its source props are different.
-  const size = shared(WINDOW_SIZE_KEY);
-  if (size) return size;
-  try { return JSON.parse(localStorage.getItem(WINDOW_SIZE_KEY)); } catch { return null; }
-}
-
-export function saveLightboxWindowSize(size) {
-  if (checking()) return;
-  try { localStorage.setItem(WINDOW_SIZE_KEY, JSON.stringify(size)); } catch { /* The shared copy is independent. */ }
-  setShared(WINDOW_SIZE_KEY, size);
-}
-
-export function loadPreviewZoom() {
-  if (!checking()) try { return localStorage.getItem(PREVIEW_ZOOM_KEY); } catch { /* Use default. */ }
-  return null;
-}
-
-export function savePreviewZoom(percent) {
-  if (!checking()) try { localStorage.setItem(PREVIEW_ZOOM_KEY, String(percent)); } catch { /* Zoom still works in memory. */ }
 }
 
 function location() {
@@ -62,11 +55,13 @@ function location() {
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
 }
 
+const nativeWindows = () => window()?.platform === 'windows' && !settings().wsl;
+const image = imageHost({ appHome, checking, exec, nativeWindows });
+
 export function hostScope(cx, sourceSelection) {
   const scans = checking() ? new Map() : (globalThis[Symbol.for('herdr.repoStatus.v2')] ??= new Map());
-  const nativeWindows = () => window()?.platform === 'windows' && !settings().wsl;
   return {
-    ...rasterHost({ appHome, checking, exec, nativeWindows }),
+    image,
     scans, checking, location, theme, dark: () => settings().dark !== false, now: Date.now,
     nativeWindows,
     viewerSelection: () => checking() ? null : shared(VIEWER_SELECTION_KEY),
@@ -76,6 +71,7 @@ export function hostScope(cx, sourceSelection) {
     active: () => window()?.active !== false && window()?.visible !== false,
     sourceSelection,
     changed: () => cx.notify(),
+    // Async work receives a new scope around the task context, never the caller's cx.
     spawn: fn => cx.spawn(task => fn(hostScope(task, sourceSelection))),
     sleep: ms => cx.sleep(ms),
     exec: (...args) => checking() ? Promise.reject(new Error('Unavailable during check')) : exec(...args),

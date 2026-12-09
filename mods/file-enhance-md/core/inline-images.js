@@ -81,5 +81,3 @@ export function inlineImageLayout(asset, width, zoom) {
   const imageWidth = Math.max(1, Math.round(asset.width * scale)), imageHeight = Math.max(1, Math.round(asset.height * scale));
   return { width: Math.max(width, imageWidth + 16), imageWidth, imageHeight };
 }
-
-export const inlineViewerProps = (block, asset) => ({ overlayMode: 'lightbox', path: block.path, imageAsset: asset });

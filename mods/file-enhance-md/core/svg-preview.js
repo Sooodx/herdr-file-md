@@ -1,3 +1,5 @@
+import { Buffer } from 'buffer';
+
 // Standalone SVGs use the native static renderer, not the Mermaid palette adapter.
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const nonPainting = new Set(['defs', 'style', 'title', 'desc', 'metadata', 'clipPath', 'mask', 'pattern', 'marker', 'symbol', 'foreignObject']);
@@ -158,7 +160,8 @@ export function prepareSvg(source) {
   return { width, height, format: 'SVG', extension: 'svg', svg };
 }
 
-export function decodeSvg(bytes, decodeUtf8) {
+/** @param {Uint8Array} bytes */
+export function decodeSvg(bytes) {
   const a = bytes[0], b = bytes[1];
   if ((a === 0xff && b === 0xfe) || (a === 0xfe && b === 0xff)) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -169,10 +172,11 @@ export function decodeSvg(bytes, decodeUtf8) {
     }
     return text + String.fromCharCode(...part);
   }
-  return decodeUtf8(bytes);
+  return Buffer.from(bytes).toString('utf8');
 }
 
-export function svgPreviewAsset(bytes, _path, host) {
-  const { svg, ...metadata } = prepareSvg(decodeSvg(bytes, host.decodeUtf8));
-  return { metadata, data: host.encodeUtf8(svg) };
+/** @param {Uint8Array} bytes */
+export function svgPreviewAsset(bytes) {
+  const { svg, ...metadata } = prepareSvg(decodeSvg(bytes));
+  return { metadata, data: Buffer.from(svg, 'utf8') };
 }
