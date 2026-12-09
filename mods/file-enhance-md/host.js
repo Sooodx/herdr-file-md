@@ -1,14 +1,27 @@
 import { appHome, checking, closeOverlay, exec, focused, notify, openOverlay, panes, props, readTextFile,
   run, settings, setShared, shared, spaces, terminals, theme, watchFolder, window, writeTextFile } from 'herdr';
 import { DiagramAssets } from './core/diagrams.js';
+import { RasterCache } from './core/raster-cache.js';
+import { imageBackdropPreference } from './core/image-backdrop.js';
+import { locationKey } from './core/workspace.js';
+import { rasterHost } from './raster-host.js';
 
 const MOD = 'file-enhance-md';
 const PREVIEW_ZOOM_KEY = 'preview.zoom.percent';
 const WINDOW_SIZE_KEY = 'file-enhance-md.diagram-window.size';
+const VIEWER_SELECTION_KEY = 'file-enhance-md.image.viewer-selection';
 const assetsKey = Symbol.for('file-enhance-md.diagramAssets.v2');
+
+export const imageBackdrop = imageBackdropPreference({ checking, shared, setShared,
+  readLocal: key => localStorage.getItem(key), writeLocal: (key, value) => localStorage.setItem(key, value) });
 
 export function sharedDiagramAssets() {
   return checking() ? undefined : (globalThis[assetsKey] ??= new DiagramAssets());
+}
+
+export function sharedRasterCache() {
+  const key = Symbol.for('file-enhance-md.rasterCache.v1');
+  return checking() ? undefined : (globalThis[key] ??= new RasterCache());
 }
 
 export function appViewport(zoom) {
@@ -51,9 +64,15 @@ function location() {
 
 export function hostScope(cx, sourceSelection) {
   const scans = checking() ? new Map() : (globalThis[Symbol.for('herdr.repoStatus.v2')] ??= new Map());
+  const nativeWindows = () => window()?.platform === 'windows' && !settings().wsl;
   return {
+    ...rasterHost({ appHome, checking, exec, nativeWindows }),
     scans, checking, location, theme, dark: () => settings().dark !== false, now: Date.now,
-    nativeWindows: () => window()?.platform === 'windows' && !settings().wsl,
+    nativeWindows,
+    viewerSelection: () => checking() ? null : shared(VIEWER_SELECTION_KEY),
+    setViewerSelection: selection => {
+      if (!checking() && selection.key === locationKey(location())) setShared(VIEWER_SELECTION_KEY, selection);
+    },
     active: () => window()?.active !== false && window()?.visible !== false,
     sourceSelection,
     changed: () => cx.notify(),

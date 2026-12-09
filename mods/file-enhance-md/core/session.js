@@ -1,19 +1,24 @@
 import { fileContent, fileType } from './document.js';
 import { DiagramAssets, diagramPalette, previewAssetProps } from './diagrams.js';
 import { fileReference, diagramReference, dispatchReference } from './reference.js';
-import { changeZoom, PREVIEW_ZOOM, previewZoomValue } from './zoom.js';
-import { PER_FOLDER, TOTAL, POLL_MS, under, locationKey, listDirectory, folderEntries,
+import { changeZoom, PREVIEW_ZOOM, previewZoomValue, ViewportZoom } from './zoom.js';
+import { imagePaths, imagePreview, isImage, isRaster, isSvg, siblingNavigation } from './raster.js';
+import { loadImagePreview, loadSvgSource, RasterCache } from './raster-cache.js';
+import { InlineImages } from './inline-assets.js';
+import { inlineViewerProps } from './inline-images.js';
+import { PER_FOLDER, TOTAL, POLL_MS, under, relativeFile, parentFolder, locationKey, listDirectory, folderEntries,
   searchIndex, matches, repoStatus, statusMarks, markAt } from './workspace.js';
 
 // The single application seam for the Files panel: all operations accept a short-lived host scope.
 // No host callback or GPUI context is retained by the session between operations.
 export class FileSession {
-  constructor(savedZoom, assets = new DiagramAssets()) {
+  constructor(savedZoom, assets = new DiagramAssets(), rasterCache = new RasterCache()) {
     this.previewZoom = previewZoomValue(savedZoom);
     this.saved = new Map();
     this.context = null;
     this.file = null;
     this.assets = assets;
+    this.rasterCache = rasterCache;
   }
 
   zoomPreview(action, amount) {
@@ -74,8 +79,9 @@ export class FileSession {
     }
     const saved = this.saved.get(key);
     const c = this.context = { ...location, key, on: location.on ?? null, folders: new Set(saved?.folders),
-      entries: new Map(), pending: new Set(), marks: new Map(), query: '', pollAt: 0, watchAt: 0, dirty: 0 };
-    this.file = null;
+      entries: new Map(), listing: new Map(), truncatedFolders: new Set(), pending: new Set(), marks: new Map(),
+      query: '', pollAt: 0, watchAt: 0, dirty: 0 };
+    this.back();
     if (!c.cwd) return;
     if (saved?.path) this.open(saved.path, host, saved.mode);
     if (host.watch && !c.on) host.spawn(async task => {
@@ -118,10 +124,10 @@ export class FileSession {
     else c.index = null;
     host.spawn(async task => {
       try {
-        for (const path of ['', ...c.folders]) {
+        for (const path of new Set(['', ...c.folders, c.imageDirectory?.parent ?? ''])) {
           if (!this.current(c, task)) return;
           try { await this.loadFolder(c, path, task); }
-          catch (error) { if (!path) throw error; c.entries.delete(path); }
+          catch (error) { if (!path) throw error; }
         }
         const top = await task.exec('git', ['rev-parse', '--show-toplevel'], { cwd: c.cwd, on: c.on }).catch(() => null);
         if (!this.current(c, task)) return;
@@ -152,13 +158,43 @@ export class FileSession {
   }
 
   async loadFolder(c, path, host) {
-    if (path && !c.folders.has(path)) return;
-    const entries = await listDirectory(host, c, path);
-    if (!this.current(c, host) || (path && !c.folders.has(path))) return;
-    let used = 0;
-    for (const [folder, list] of c.entries) if (folder !== path) used += list.length;
-    c.entries.set(path, folderEntries(entries, TOTAL - used));
-    c.limited ||= entries.length > PER_FOLDER || used + entries.length > TOTAL;
+    if (path && !c.folders.has(path) && c.imageDirectory?.parent !== path) return;
+    if (c.listing.has(path)) return c.listing.get(path);
+    const load = async () => {
+      try {
+        const all = c.imageDirectory?.parent === path;
+        let entries = await listDirectory(host, c, path, all);
+        if (!this.current(c, host)) return;
+        // An image may have opened while the capped tree listing was in flight.
+        if (!all && entries.length > PER_FOLDER && c.imageDirectory?.parent === path) {
+          entries = await listDirectory(host, c, path, true);
+          if (!this.current(c, host)) return;
+        }
+        if (c.imageDirectory?.parent === path) c.imageDirectory.paths = imagePaths(path, entries);
+        // Loading a Filter hit's directory must not expand it or consume any
+        // of the tree's entry budget. Only keep the active hidden sibling list.
+        if (path && !c.folders.has(path)) return;
+        let used = 0;
+        for (const [folder, list] of c.entries) if (folder !== path) used += list.length;
+        const visible = folderEntries(entries, TOTAL - used);
+        c.entries.set(path, visible);
+        if (visible.length < entries.length) {
+          c.truncatedFolders.add(path);
+          c.limited = true;
+        } else c.truncatedFolders.delete(path);
+      } catch (error) {
+        if (!this.current(c, host)) return;
+        if (c.imageDirectory?.parent === path) c.imageDirectory.paths = [];
+        if (path) {
+          c.entries.delete(path);
+          c.truncatedFolders.delete(path);
+        }
+        throw error;
+      } finally { c.listing.delete(path); }
+    };
+    const listing = load();
+    c.listing.set(path, listing);
+    return listing;
   }
 
   toggleFolder(path, host) {
@@ -168,6 +204,7 @@ export class FileSession {
       for (const folder of c.folders) if (folder === path || folder.startsWith(path + '/')) {
         c.folders.delete(folder);
         c.entries.delete(folder);
+        c.truncatedFolders.delete(folder);
       }
     } else {
       c.folders.add(path);
@@ -220,23 +257,95 @@ export class FileSession {
     return { rows, limited: c.limited, error: c.error, message: c.loading ? 'Loading files…' : c.cwd ? 'No files' : 'No folder' };
   }
 
-  open(path, host, mode) {
-    if (!this.context?.cwd || !path || path.split('/').some(p => p === '..' || p === '.' || !p) || host.checking()) return;
+  open(path, host, mode, content = null) {
+    if (!this.context?.cwd || !relativeFile(path) || host.checking()) return;
     const { markdown } = fileType(path);
-    this.file = { path, markdown, mode: mode ?? (markdown ? 'preview' : 'source'), content: null,
-      selection: null, held: false, pollAt: 0, diagramMode: new Set(), graphics: new Map() };
-    this.refreshFile(host);
+    const raster = isRaster(path), svg = isSvg(path);
+    this.viewerLink = null;
+    this.file = { path, markdown, svg, mode: raster ? 'raster' : mode ?? (svg ? 'image' : markdown ? 'preview' : 'source'), content,
+      svgViews: svg ? new Map(content ? [['image', content]] : []) : null, viewEpoch: 0, rasterZoom: raster || svg ? new ViewportZoom({ capAtActual: true }) : null,
+      selection: null, held: false, pollAt: content ? host.now() + POLL_MS : 0, diagramMode: new Set(), graphics: new Map(),
+      inline: markdown ? new InlineImages(this.rasterCache) : null };
+    this.ensureImageDirectory(host);
+    if (!content) this.refreshFile(host);
   }
 
-  back() { this.file = null; }
+  back() {
+    this.file = this.viewerLink = null;
+    if (this.context) this.context.imageDirectory = null;
+  }
+
+  ensureImageDirectory(host) {
+    const c = this.context, f = this.file;
+    if (!imagePreview(f)) { c.imageDirectory = null; return; }
+    const parent = parentFolder(f.path);
+    if (c.imageDirectory?.parent === parent) return;
+    const cached = c.entries.get(parent);
+    const paths = cached ? imagePaths(parent, cached) : [];
+    c.imageDirectory = { parent, paths };
+    if (!paths.includes(f.path) || c.truncatedFolders.has(parent)) host.spawn(async task => {
+      if (!this.current(c, task)) return;
+      try { await this.loadFolder(c, parent, task); }
+      catch { /* Directory removed or unreadable: keep Preview usable. */ }
+      if (this.current(c, task)) task.changed();
+    });
+  }
+
+  imageNavigation() {
+    if (imagePreview(this.file)) return siblingNavigation(this.context.imageDirectory?.paths ?? [], this.file.path);
+    return null;
+  }
+
+  stepImage(direction, host) {
+    if (host.checking() || !this.context || !this.current(this.context, host)) return false;
+    const nav = this.imageNavigation(), path = direction === -1 ? nav?.previous : direction === 1 ? nav?.next : null;
+    if (!path) return false;
+    this.open(path, host);
+    return true;
+  }
+
+  linkImageViewer(token, file, host) {
+    const c = this.context;
+    if (!c || host.checking() || !this.current(c, host) || file !== this.file || !imagePreview(file) || !file.content?.image) return null;
+    const link = { token, key: c.key, path: file.path, paths: c.imageDirectory?.paths ?? [] };
+    this.viewerLink = { link, file };
+    return link;
+  }
+
+  syncImageViewer(host) {
+    const c = this.context, bound = this.viewerLink, f = this.file;
+    if (host.checking() || !bound || f !== bound.file || !imagePreview(f) || !this.current(c, host)) return false;
+    const update = host.viewerSelection();
+    const { token, key, path } = bound.link;
+    if (update?.token !== token || update.key !== key || key !== c.key || f.path === update.path ||
+        !relativeFile(update.path) || !isImage(update.path) || parentFolder(update.path) !== parentFolder(path) || !update.content) return false;
+    this.open(update.path, host, undefined, update.content);
+    this.viewerLink = { link: bound.link, file: this.file };
+    return true;
+  }
 
   toggleView(host) {
     const f = this.file;
-    if (!f?.markdown) return;
-    f.mode = f.mode === 'preview' ? 'source' : 'preview';
+    if (!f?.markdown && !f?.svg) return;
     f.held = false;
     f.selection = null;
     this.flush(host);
+    f.mode = f.mode === 'source' ? (f.svg ? 'image' : 'preview') : 'source';
+    if (f.svg) {
+      this.viewerLink = null;
+      f.viewEpoch++;
+      f.content = f.svgViews.get(f.mode) ?? null;
+      this.ensureImageDirectory(host);
+      this.refreshFile(host, true);
+    } else if (f.mode === 'preview') this.refreshInlineImages(host);
+    else f.inline?.pause();
+  }
+
+  refreshInlineImages(host, force = false) {
+    const f = this.file, c = this.context;
+    if (f?.mode !== 'preview' || !f.inline) return;
+    f.inline.refresh(host, c, task => this.file === f && f.mode === 'preview' && this.current(c, task),
+      () => f.held || f.selection, force);
   }
 
   refreshFile(host, force = false) {
@@ -245,26 +354,49 @@ export class FileSession {
     if (f.reading) { f.readAgain ||= force; return; }
     f.reading = true;
     f.pollAt = host.now() + POLL_MS;
+    const mode = f.mode, epoch = f.viewEpoch, path = under(c.cwd, f.path);
+    const previous = f.pending ?? f.content;
     host.spawn(async task => {
+      const valid = () => this.file === f && f.viewEpoch === epoch && this.current(c, task);
       try {
-        let text = null, error = null;
-        try { text = await task.read(under(c.cwd, f.path), { on: c.on }); }
-        catch { error = 'Cannot preview this file (binary, too large, or unreadable)'; }
-        if (this.file !== f || !this.current(c, task)) return;
-        // Editor has no selection-change callback. Sample again at publication,
-        // not only on pointer events or ticks, to catch a keyboard selection.
-        if (f.mode === 'source' && task.sourceSelection) {
-          const range = task.sourceSelection();
-          f.selection = range && range.start !== range.end ? { kind: 'source', range } : null;
+        if (mode === 'raster' || mode === 'image') {
+          const next = await loadImagePreview(task, this.rasterCache, c, f.path, previous);
+          if (next && valid() && next !== f.content && (next.image || next.error !== f.content?.error)) this.applyContent(f, next, task);
+          return;
         }
-        if (f.content && f.diskText === text && f.diskError === error) { this.flush(task); return; }
+        if (f.svg) {
+          const next = await loadSvgSource(task, path, c.on, previous);
+          if (!next || !valid()) return;
+          this.sampleSourceSelection(f, task);
+          if (next === f.content || (f.content && next.text === f.content.text && next.error === f.content.error &&
+              next.truncated === f.content.truncated && next.prefix === f.content.prefix)) {
+            f.content.sourceStat = next.sourceStat;
+            f.pending = null;
+          } else if (f.held || f.selection) f.pending = next;
+          else this.applyContent(f, next, task);
+          return;
+        }
+        let text = null, error = null;
+        try { text = await task.read(path, { on: c.on }); }
+        catch { error = 'Cannot preview this file (binary, too large, or unreadable)'; }
+        if (!valid()) return;
+        this.sampleSourceSelection(f, task);
+        if (f.content && f.diskText === text && f.diskError === error) {
+          const content = f.content;
+          this.flush(task);
+          if (f.content === content) this.refreshInlineImages(task, force);
+          return;
+        }
         f.diskText = text;
         f.diskError = error;
         const next = fileContent(f.path, text, error);
         if (f.content && f.content.text === next.text && f.content.error === next.error && f.content.truncated === next.truncated) {
           f.pending = null; // Disk may have reverted to the currently displayed text.
-        } else if (f.held || f.selection) f.pending = next;
-        else this.applyContent(f, next, task);
+          this.refreshInlineImages(task, force);
+        } else if (f.held || f.selection) {
+          f.pending = next;
+          this.refreshInlineImages(task, force);
+        } else this.applyContent(f, next, task);
       } finally {
         f.reading = false;
         if (f.readAgain && this.file === f && this.current(c, task)) {
@@ -275,12 +407,23 @@ export class FileSession {
     });
   }
 
+  sampleSourceSelection(f, host) {
+    // Editor has no selection-change callback. Sample again at publication to
+    // catch selections made after the last pointer callback or poll.
+    if (f.mode !== 'source' || !host.sourceSelection) return;
+    const range = host.sourceSelection();
+    f.selection = range && range.start !== range.end ? { kind: 'source', range } : null;
+  }
+
   applyContent(f, next, host) {
     const old = f.content?.document?.blocks ?? [];
     const kept = new Set(old.filter(b => f.diagramMode.has(b.id)).map(b => JSON.stringify([b.id, b.source])));
     f.content = next;
+    f.svgViews?.set(f.mode, next);
     f.diagramMode = new Set((next.document?.blocks ?? []).filter(b => kept.has(JSON.stringify([b.id, b.source]))).map(b => b.id));
     f.pending = null;
+    f.inline?.use(next.document);
+    this.refreshInlineImages(host);
     host.changed();
   }
 
@@ -308,12 +451,18 @@ export class FileSession {
 
   flush(host) {
     const f = this.file;
-    if (f?.pending && !f.selection && !f.held) this.applyContent(f, f.pending, host);
+    if (!f || f.selection || f.held) return;
+    if (f.pending) this.applyContent(f, f.pending, host);
+    f.inline?.flush(host);
   }
 
   reference(block) {
     const f = this.file;
     if (!f) return null;
+    if (block?.kind === 'image') {
+      const result = this.inlineBlock(f, block) && f.inline.visible.get(block.path);
+      return result && !result.blocked ? { text: `@${block.path}`, lines: 0 } : null;
+    }
     return block ? diagramReference(f.path, block) : fileReference(f, f.selection);
   }
 
@@ -326,6 +475,16 @@ export class FileSession {
   }
 
   graphic(block, host, density) { return this.assets.get(block, diagramPalette(host.theme(), host.dark()), host, density); }
+
+  inlineBlock(file, block) {
+    return file === this.file && file?.mode === 'preview' && block?.kind === 'image' && file.content?.document?.blocks.includes(block);
+  }
+
+  inlineViewer(file, block, host) {
+    if (host.checking() || !this.inlineBlock(file, block) || !this.current(this.context, host)) return null;
+    const asset = file.inline.visible.get(block.path)?.image;
+    return asset ? inlineViewerProps(block, asset) : null;
+  }
 
   lightboxSeed(block) {
     const asset = this.file?.graphics.get(block.id);

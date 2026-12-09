@@ -1,10 +1,26 @@
 export const PER_FOLDER = 500, TOTAL = 5000, POLL_MS = 10_000;
 export const under = (root, path) => /[\\/]$/.test(root) && (!root.endsWith('\\') || /^[A-Za-z]:|^\\/.test(root)) ? root + path : `${root}/${path}`;
+export const relativeFile = path => typeof path === 'string' && path !== '' && !path.split('/').some(p => !p || p === '.' || p === '..');
+export const parentFolder = path => path.slice(0, Math.max(0, path.lastIndexOf('/')));
 export const locationKey = ({ cwd, on, space }) => JSON.stringify([space ?? null, cwd || null, on ?? null]);
 const ignored = ['.git', 'node_modules', 'vendor', 'dist', 'build', 'out', 'target', '.next', '.cache', '__pycache__', '.venv', 'coverage'];
-const cleanSort = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }) || a.localeCompare(b);
+export function compareNames(a, b) {
+  // The mod runtime's localeCompare does not honor the Intl numeric option.
+  // Compare digit runs explicitly so the tree and image navigation agree in
+  // both the native runtime and Node, including numbers beyond MAX_SAFE_INTEGER.
+  const left = a.toLowerCase().split(/(\d+)/), right = b.toLowerCase().split(/(\d+)/);
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    let order;
+    if (i % 2) {
+      const x = left[i].replace(/^0+/, ''), y = right[i].replace(/^0+/, '');
+      order = x.length - y.length || (x < y ? -1 : x > y ? 1 : 0);
+    } else order = left[i].localeCompare(right[i], undefined, { sensitivity: 'base' });
+    if (order) return order;
+  }
+  return left.length - right.length || a.localeCompare(b);
+}
 
-const directoryScript = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
+const directoryScript = 'n=0; for p in "$2"/* "$2"/.[!.]* "$2"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$1" = bounded ] && [ "$n" -gt 500 ] && break; done; test -d "$2"';
 const psPrefix = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ErrorActionPreference = "Stop"; ';
 const psLiteral = path => `'${path.replace(/['‘’‚‛]/g, '$&$&')}'`;
 const psChildren = 'Get-ChildItem -LiteralPath $p -Force';
@@ -19,16 +35,16 @@ async function onPlatform(host, context, unix, windows) {
   }
 }
 
-export async function listDirectory(host, context, path) {
+export async function listDirectory(host, context, path, all = false) {
   const { cwd, on } = context, absolute = path ? under(cwd, path) : cwd;
   return onPlatform(host, context, async () => {
-    const r = await host.exec('sh', ['-c', directoryScript, 'files', absolute], { on });
+    const r = await host.exec('sh', ['-c', directoryScript, 'files', all ? 'all' : 'bounded', absolute], { on });
     if (r.code !== 0) throw new Error(r.stderr || 'Cannot list this folder');
     const fields = r.stdout.split('\0'), out = [];
     for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] === 'd' });
     return out;
   }, async () => {
-    const script = `${psPrefix} $p = ${psLiteral(absolute)}; @(${psChildren} | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=${psIsDir} } }) | ConvertTo-Json -Compress`;
+    const script = `${psPrefix} $p = ${psLiteral(absolute)}; @(${psChildren} | Where-Object Name -ne '.git'${all ? '' : ' | Select-Object -First 501'} | ForEach-Object { @{ name=$_.Name; dir=${psIsDir} } }) | ConvertTo-Json -Compress`;
     const r = await host.exec('powershell', ['-NoProfile', '-Command', script], { on });
     if (r.code !== 0) throw new Error(r.stderr || 'Cannot list this folder');
     const result = JSON.parse(r.stdout || '[]');
@@ -37,7 +53,7 @@ export async function listDirectory(host, context, path) {
 }
 
 export function folderEntries(entries, room) {
-  return entries.slice(0, Math.max(0, Math.min(PER_FOLDER, room))).sort((a, b) => Number(b.dir) - Number(a.dir) || cleanSort(a.name, b.name));
+  return entries.slice(0, Math.max(0, Math.min(PER_FOLDER, room))).sort((a, b) => Number(b.dir) - Number(a.dir) || compareNames(a.name, b.name));
 }
 
 export async function searchIndex(host, context) {
@@ -58,7 +74,7 @@ export async function searchIndex(host, context) {
     if (r.code !== 0 && !r.stdout) throw new Error(r.stderr || 'Cannot search this folder');
     return fields(r);
   });
-  return [...new Set(paths.filter(path => path && !path.split('/').includes('.git')))].sort(cleanSort)
+  return [...new Set(paths.filter(path => path && !path.split('/').includes('.git')))].sort(compareNames)
     .map(path => ({ path, lower: path.toLowerCase() }));
 }
 

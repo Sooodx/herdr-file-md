@@ -1,34 +1,117 @@
 import { DiagramAssets, diagramPalette, matchingPreview } from './diagrams.js';
-import { changeZoom, fitZoom, LIGHTBOX_ZOOM } from './zoom.js';
+import { imagePaths, siblingNavigation } from './raster.js';
+import { loadImagePreview, RasterCache } from './raster-cache.js';
+import { listDirectory, locationKey, parentFolder, POLL_MS, under } from './workspace.js';
+import { ViewportZoom } from './zoom.js';
+
+export const LIGHTBOX_HEADER = 43;
+export const arrowDirection = key => key === 'left' ? -1 : key === 'right' ? 1 : 0;
 
 function floatingSize(viewport, preferred) {
   const axis = (available, value, fallback, minimum) => {
     const max = Math.max(1, Math.floor(available * 0.92));
     return Math.min(max, Math.max(minimum, Number.isFinite(value) ? Math.round(value) : fallback));
   };
-  return { width: axis(viewport.width, preferred?.width, 680, 340),
-    height: axis(viewport.height, preferred?.height, 500, 240) };
+  return {
+    width: axis(viewport.width, preferred?.width, 680, 340),
+    height: axis(viewport.height, preferred?.height, 500, 240),
+  };
 }
 
+// Unified Lightbox module for all three floating modes:
+// - 'diagram': Mermaid Diagram with instant preview reuse + hi-res upgrade
+// - 'inline-image': Isolated Markdown inline image (no sibling navigation)
+// - 'standalone-image': Panel-linked image with sibling watch, poll, and stepping
 export class LightboxSession {
-  constructor(assets = new DiagramAssets()) {
-    this.zoom = null; // Fit, recomputed whenever the viewport changes.
-    this.fitFactor = 1;
-    this.offset = { x: 0, y: 0 };
-    this.windowSize = null;
-    this.resize = null;
-    this.drag = null;
-    this.state = null;
+  constructor(options = {}, { assets = new DiagramAssets(), cache = new RasterCache(), savedSize = null,
+      viewport = { width: 1000, height: 760 } } = {}) {
+    this.options = options ?? {};
     this.assets = assets;
+    this.cache = cache;
+    this.mode = this.options.imageAsset
+      ? (this.options.imageNavigation ? 'standalone-image' : 'inline-image')
+      : 'diagram';
+    this.isImage = this.mode !== 'diagram';
+    this.viewport = new ViewportZoom({ capAtActual: this.isImage });
+    this.windowSize = null;
+    this.canvasViewport = { width: 680, height: 500 - LIGHTBOX_HEADER };
+    this.resize = null;
     this.closed = false;
+
+    // Diagram state
+    this.diagramState = null;
+
+    // Standalone image navigation & reload state
+    if (this.mode === 'standalone-image') {
+      const link = this.options.imageNavigation;
+      this.link = link;
+      this.parent = parentFolder(link.path);
+      this.path = link.path;
+      this.paths = [...(link.paths ?? [])];
+      this.content = { image: this.options.imageAsset };
+      this.target = null;
+      this.pollAt = 0;
+      this.refreshing = false;
+      this.refreshAgain = false;
+      this.watching = null;
+    }
+
+    this.sizeWindow(viewport, savedSize);
   }
 
-  close() { this.closed = true; }
+  get hasPolling() { return this.mode === 'standalone-image'; }
 
-  sizeWindow(viewport, preferred = this.windowSize) {
-    const next = floatingSize(viewport, preferred), current = this.windowSize;
+  validLocation(host) {
+    return !this.closed && !host.checking() && this.mode === 'standalone-image' &&
+      locationKey(host.location()) === this.link.key;
+  }
+
+  start(host) {
+    if (!this.validLocation(host)) return;
+    this.refresh(host);
+    const location = host.location();
+    if (!host.watch || location.on) return;
+    host.spawn(async task => {
+      try {
+        while (this.validLocation(task)) {
+          this.watching = task.watch(this.parent ? under(location.cwd, this.parent) : location.cwd);
+          if (!(await this.watching).length || !this.validLocation(task)) return;
+          if (task.active()) this.refresh(task);
+          else this.pollAt = 0;
+        }
+      } catch { /* Polling also covers unsupported or ignored watches. */ }
+      finally { this.watching = null; }
+    });
+  }
+
+  poll(host) {
+    if (this.mode === 'standalone-image' && host.active() && host.now() >= this.pollAt) this.refresh(host);
+  }
+
+  close() {
+    this.closed = true;
+    this.watching?.cancel();
+  }
+
+  measureCanvasFromWindow() {
+    const { width, height } = this.windowSize;
+    // Fit updates in the same frame as a drag, before the canvas reports its layout.
+    this.canvasViewport = { width, height: Math.max(1, height - LIGHTBOX_HEADER) };
+  }
+
+  sizeWindow(appViewport, preferred = this.windowSize) {
+    const next = floatingSize(appViewport, preferred), current = this.windowSize;
     if (current?.width === next.width && current.height === next.height) return false;
     this.windowSize = next;
+    this.measureCanvasFromWindow();
+    return true;
+  }
+
+  setCanvasSize({ width, height }) {
+    width = Math.max(1, Math.floor(width));
+    height = Math.max(1, Math.floor(height));
+    if (width === this.canvasViewport.width && height === this.canvasViewport.height) return false;
+    this.canvasViewport = { width, height };
     return true;
   }
 
@@ -36,14 +119,16 @@ export class LightboxSession {
     this.resize = { edge, point, size: this.windowSize };
   }
 
-  moveResize(point, viewport) {
+  moveResize(point, pressed, appViewport) {
     const active = this.resize;
-    if (!active) return false;
+    if (!active) return { changed: false, finished: null };
+    if (!pressed) return { changed: false, finished: this.finishResize() };
     const { edge, point: start, size } = active;
-    return this.sizeWindow(viewport, {
+    const changed = this.sizeWindow(appViewport, {
       width: size.width + (edge !== 'bottom' ? point.x - start.x : 0),
       height: size.height + (edge !== 'right' ? point.y - start.y : 0),
     });
+    return { changed, finished: null };
   }
 
   finishResize() {
@@ -53,83 +138,145 @@ export class LightboxSession {
     return active && (active.size.width !== size.width || active.size.height !== size.height) ? size : null;
   }
 
-  percent(asset, viewport, padding = 12) {
-    if (this.zoom !== null) return this.zoom;
-    const fit = fitZoom(asset, viewport, padding);
-    return fit < LIGHTBOX_ZOOM.min ? Math.min(fit * this.fitFactor, LIGHTBOX_ZOOM.min) : fit;
+  activeAsset() {
+    if (this.mode === 'standalone-image') return this.target ? null : this.content.image;
+    if (this.mode === 'inline-image') return this.options.imageAsset;
+    return this.diagramState?.asset ?? null;
   }
 
-  transform(asset, viewport) {
-    const scale = this.percent(asset, viewport) / 100;
-    const width = asset.width * scale, height = asset.height * scale;
-    return { width, height, x: (viewport.width - width) / 2 + this.offset.x,
-      y: (viewport.height - height) / 2 + this.offset.y };
+  zoom(action, amount, anchor) {
+    return this.viewport.change(action, this.activeAsset(), this.canvasViewport, amount, anchor);
   }
 
-  setZoom(action, asset, viewport, amount, anchor) {
-    if (action === 'fit' || action === 'reset') {
-      this.offset = { x: 0, y: 0 };
-      this.fitFactor = 1;
-      this.endDrag();
-      return this.zoom = action === 'fit' ? null : 100;
-    }
-    if (!asset?.width || !asset?.height) return this.zoom;
-    const fit = fitZoom(asset, viewport), current = this.percent(asset, viewport);
-    // For huge diagrams, step up from the fitted overview instead of jumping
-    // straight to 25%. Below 25% this stays relative to Fit; once manual zoom
-    // begins its normal floor still applies.
-    let next;
-    if (current < LIGHTBOX_ZOOM.min) {
-      if (action === 'in') next = Math.min(LIGHTBOX_ZOOM.min, current * 1.25);
-      else if (action === 'out') next = Math.max(fit, current / 1.25);
-      else next = changeZoom(current, { ...LIGHTBOX_ZOOM, min: fit }, action, amount);
-    } else next = changeZoom(current, LIGHTBOX_ZOOM, action, amount);
-    if (next === current) return this.zoom;
-    // Offsets are relative to the center of the viewport. Scale the distance
-    // from the screen-space anchor to the diagram center, not from the origin.
-    const ratio = next / current;
-    const x = (anchor?.x ?? viewport.width / 2) - viewport.width / 2;
-    const y = (anchor?.y ?? viewport.height / 2) - viewport.height / 2;
-    this.offset = { x: x + (this.offset.x - x) * ratio,
-      y: y + (this.offset.y - y) * ratio };
-    this.fitFactor = next < LIGHTBOX_ZOOM.min ? next / fit : 1;
-    return this.zoom = next < LIGHTBOX_ZOOM.min ? null : next;
-  }
-
-  startDrag(point) { this.drag = point; }
-
-  moveDrag(point, pressed) {
-    const previous = this.drag;
-    if (!previous) return false;
-    if (!pressed) return this.endDrag();
-    this.drag = point;
-    const dx = point.x - previous.x, dy = point.y - previous.y;
-    if (!dx && !dy) return false;
-    this.offset = { x: this.offset.x + dx, y: this.offset.y + dy };
+  startPan(point) {
+    if (!this.isReady(this.activeAsset())) return false;
+    this.viewport.startDrag(point);
     return true;
   }
 
-  endDrag() {
-    const wasDragging = Boolean(this.drag);
-    this.drag = null;
-    return wasDragging;
+  movePan(point, pressed) {
+    return this.viewport.moveDrag(point, pressed);
   }
 
-  prepare(block, seed, host) {
+  endPan() {
+    return this.viewport.endDrag();
+  }
+
+  isReady(asset) {
+    return this.isImage ? Boolean(asset) : asset?.status === 'graphic';
+  }
+
+  navigation(host) {
+    return this.validLocation(host) ? siblingNavigation(this.paths, this.target?.path ?? this.path) : null;
+  }
+
+  refresh(host) {
+    if (!this.validLocation(host)) return;
+    if (this.refreshing) { this.refreshAgain = true; return; }
+    this.refreshing = true;
+    this.pollAt = host.now() + POLL_MS;
+    const location = host.location(), path = this.path, content = this.content;
+    host.spawn(async task => {
+      try {
+        let entries;
+        try { entries = await listDirectory(task, location, this.parent, true); }
+        catch { entries = []; }
+        if (!this.validLocation(task)) return;
+        const paths = imagePaths(this.parent, entries);
+        if (paths.length !== this.paths.length || paths.some((p, i) => p !== this.paths[i])) {
+          this.paths = paths;
+          task.changed();
+        }
+        if (this.target || this.path !== path || this.content !== content) return;
+        const next = await loadImagePreview(task, this.cache, location, path, content);
+        if (this.validLocation(task) && !this.target && this.path === path && this.content === content && next &&
+            next !== content && (next.image || next.error !== content.error)) {
+          this.content = next;
+          task.changed();
+        }
+      } finally {
+        this.refreshing = false;
+        if (this.refreshAgain) {
+          this.refreshAgain = false;
+          this.refresh(task);
+        }
+      }
+    });
+  }
+
+  step(direction, host) {
+    const nav = this.navigation(host), path = direction === -1 ? nav?.previous : direction === 1 ? nav?.next : null;
+    if (!path) return false;
+    const target = this.target = { path }, location = host.location();
+    host.spawn(async task => {
+      if (this.target !== target) return;
+      if (!this.validLocation(task)) { this.target = null; return; }
+      const content = await loadImagePreview(task, this.cache, location, path, this.path === path ? this.content : null);
+      if (this.target !== target) return;
+      this.target = null;
+      if (!content || !this.validLocation(task)) return;
+      this.path = path;
+      this.content = content;
+      this.viewport.change('fit');
+      task.setViewerSelection({ token: this.link.token, key: this.link.key, path, content });
+      task.changed();
+    });
+    return true;
+  }
+
+  handleKey(event, host) {
+    if (event.key === 'escape') return 'close';
+    const direction = arrowDirection(event.key), m = event.modifiers ?? {};
+    if (!direction || m.control || m.alt || m.shift || m.platform) return null;
+    return this.step(direction, host) ? 'stepped' : null;
+  }
+
+  prepareDiagram(host) {
     const palette = diagramPalette(host.theme(), host.dark()), key = JSON.stringify(palette);
-    if (this.state?.palette === key) return this.state.asset;
-    const preview = matchingPreview(seed, key) ? seed : null;
-    const state = this.state = { palette: key, asset: preview, preview };
+    if (this.diagramState?.palette === key) return this.diagramState.asset;
+    const preview = matchingPreview(this.options.previewAsset, key) ? this.options.previewAsset : null;
+    const state = this.diagramState = { palette: key, asset: preview, preview };
     if (host.checking()) return state.asset;
+    const block = { source: this.options.source };
     host.spawn(async task => {
       if (preview) await task.sleep(60); // Let the already-rasterized inline asset paint first.
-      if (this.closed || this.state !== state) return;
+      if (this.closed || this.diagramState !== state) return;
       const upgraded = await this.assets.get(block, palette, task, 2.5, preview);
-      if (this.closed || this.state !== state || (state.asset && upgraded.status !== 'graphic') ||
+      if (this.closed || this.diagramState !== state || (state.asset && upgraded.status !== 'graphic') ||
           (state.asset && state.asset.path === upgraded.path)) return;
       state.asset = upgraded;
       task.changed();
     });
     return state.asset;
+  }
+
+  view(host) {
+    const asset = this.mode === 'diagram' ? this.prepareDiagram(host) : this.activeAsset();
+    const ready = this.isReady(asset);
+    const navigation = this.navigation(host);
+    const compact = Boolean(navigation && this.windowSize.width < 460);
+    const path = this.mode === 'standalone-image' ? (this.target?.path ?? this.path) : this.options.path;
+    const subtitle = this.isImage ? path : `${path}:${this.options.startLine}–${this.options.endLine}`;
+    const notice = this.mode === 'standalone-image'
+      ? (this.target ? 'Loading image…' : this.content.error ?? null)
+      : (ready ? null : asset?.notice ?? (this.isImage ? 'Loading image…' : 'Rendering Mermaid…'));
+    return {
+      mode: this.mode,
+      windowSize: this.windowSize,
+      canvasViewport: this.canvasViewport,
+      title: this.isImage ? null : (asset?.title ?? 'Diagram'),
+      subtitle,
+      compact,
+      percent: this.viewport.percentLabel(asset, this.canvasViewport),
+      isFit: this.viewport.isFit,
+      showBackdrop: this.isImage,
+      navigation,
+      ready,
+      dragging: this.viewport.dragging,
+      notice,
+      asset,
+      previewAsset: this.mode === 'diagram' ? (this.diagramState?.preview ?? null) : null,
+      frame: ready ? this.viewport.transform(asset, this.canvasViewport) : null,
+    };
   }
 }

@@ -1,6 +1,9 @@
-import { div, image, svg } from 'gpui-kit';
+import { Background, div, image, PathBuilder, svg } from 'gpui-kit';
 import { Editor, h_flex, Input, Scrollbar, TextView, v_flex } from 'gpui-base';
 import { fenced } from './core/reference.js';
+import { formatBytes, isImage } from './core/raster.js';
+import { backdropLabels } from './core/image-backdrop.js';
+import { inlineImageLayout } from './core/inline-images.js';
 
 const icons = 'mods/file-enhance-md';
 export const label = (text, t) => div().text_size(12).text_color(t.muted).child(text);
@@ -45,7 +48,7 @@ function treeRow(row, t, click) {
     .items_center().rounded(5).cursor_pointer().hover(s => s.bg(t.hover))
     .on_mouse_down('left', (e, cx) => { cx.stop_propagation(); click(e, cx); })
     .when(depth !== undefined, el => el.child(dir ? svg(`${icons}/chevron-${open ? 'down' : 'right'}.svg`).size(11).flex_none().text_color(t.dim) : div().w(11).flex_none()))
-    .child(svg(`${icons}/${dir ? 'folder' : 'file'}.svg`).size(13).flex_none().text_color(t.muted))
+    .child(svg(`${icons}/${dir ? 'folder' : isImage(path) ? 'image' : 'file'}.svg`).size(13).flex_none().text_color(t.muted))
     .child(div().flex_1().min_w(0).truncate().child(name))
     .when(Boolean(mark), el => el.child(div().text_size(11).text_color(markColor).child(mark)));
 }
@@ -103,7 +106,75 @@ function diagram(view, f, block, t, width, zoom, fontSize) {
       .child(graphicImage(asset, layout.scale))));
 }
 
+export function navigationButtons(view, id, nav, t, onPress = false) {
+  const step = (side, glyph, path, direction) => path
+    ? button(`${id}-${side}`, glyph, t, (_e, cx) => view.stepImage(direction, cx), false, onPress)
+    : h_flex().h(24).px(7).flex_none().items_center().text_size(11.5).text_color(t.dim).child(glyph);
+  return h_flex().flex_none().items_center().gap(4)
+    .child(step('prev', '‹', nav.previous, -1))
+    .child(label(`${nav.index ?? '—'} / ${nav.count}`, t).flex_none())
+    .child(step('next', '›', nav.next, 1));
+}
+
+export function backdropButton(view, id, { mode }, t, onPress = false) {
+  return button(id, backdropLabels[mode], t, (_e, cx) => view.cycleImageBackdrop(cx), false, onPress);
+}
+
+function imageOnBackdrop(asset, width, height, { mode, dark }) {
+  const base = mode === 'light' ? '#f7f7f8' : mode === 'dark' ? '#18191b' : dark ? '#2a2e35' : '#e6e7ea';
+  return div().relative().w(width).h(height).flex_none().bg(base)
+    .when(mode === 'grid', el => {
+      const rect = PathBuilder.fill().move_to('0%', '0%').line_to('100%', '0%').line_to('100%', '100%').line_to('0%', '100%').close().build();
+      return el.child(globalThis.window.paint_path(rect, Background.checkerboard(dark ? '#343840' : '#f0f1f3', 8))
+        .absolute().top(0).left(0).size_full());
+    })
+    .child(image(asset.path).w(width).h(height).flex_none());
+}
+
+function inlineImageCard(view, f, block, t, width, zoom) {
+  const result = f.inline.visible.get(block.path), asset = result?.image;
+  const layout = inlineImageLayout(asset, width, zoom);
+  const notice = block.error ?? result?.error;
+  return v_flex().flex_none().w(layout.width).min_w(0).rounded(7).border_1().border_color(t.border).bg(t.background).overflow_hidden()
+    .child(div().w_full().bg(t.raised).child(h_flex().w(width).h(33).px(7).gap(4).items_center()
+      .child(label(block.alt || block.name, t).font_medium().flex_1().min_w(0).truncate())
+      .when(Boolean(result) && !result?.blocked, el => el
+        .child(button(`inline-ref-${block.id}`, 'Reference', t, (_e, cx) => view.send(cx, 'insert', block), false, true))
+        .child(button(`inline-copy-${block.id}`, 'Copy', t, (_e, cx) => view.send(cx, 'copy', block), false, true)))))
+    .child(asset ? h_flex().id(`inline-viewer-${block.id}`).w_full().p(8).justify_center().cursor_pointer().hover(s => s.bg(t.hover))
+      .on_click((_e, cx) => view.openInlineImage(f, block, cx))
+      .child(imageOnBackdrop(asset, layout.imageWidth, layout.imageHeight, view.imageBackdrop()))
+      : label(notice ?? 'Loading image…', t).px(8).py(6));
+}
+
+function rasterBody(view, f, t) {
+  const asset = f.content?.image, size = view.rasterViewport;
+  const viewport = div().id('raster-body').relative().flex_1().min_h(0).overflow_hidden()
+    .on_size_change((next, cx) => view.measureRaster(next, cx));
+  const backdrop = view.imageBackdrop(), nav = view.session.imageNavigation();
+  if (asset) {
+    const scale = f.rasterZoom.percent(asset, size) / 100;
+    const width = Math.max(1, asset.width * scale), height = Math.max(1, asset.height * scale);
+    const id = `raster-${f.path}`;
+    const scroll = zoomGestures(div().id(id).absolute().inset_0().overflow_scroll(),
+      (cx, action, amount) => view.setRasterZoom(cx, action, amount));
+    const stage = h_flex().w(Math.max(size.width, Math.ceil(width + 24))).h(Math.max(size.height, Math.ceil(height + 24)))
+      .items_center().justify_center().child(imageOnBackdrop(asset, width, height, backdrop).id('image-open-viewer')
+        .cursor_pointer().on_click((_e, cx) => view.openImageViewer(f, cx)));
+    scrollbars(viewport.child(scroll.child(stage)), id, true);
+  } else viewport.child(label(f.content?.error ?? 'Loading image…', t).p(12));
+  return v_flex().id('raster-preview').flex_1().min_h(0).track_focus(view.imageFocus)
+    .on_mouse_down('left', () => view.imageFocus.focus())
+    .on_key_down((event, cx) => view.imageKey(event, cx))
+    .child(viewport)
+    .child(h_flex().flex_none().h(28).px(10).gap(6).items_center().border_t(1).border_color(t.border)
+      .child(label(asset ? `${asset.width} × ${asset.height}  ·  ${asset.format}  ·  ${formatBytes(asset.size)}` : '', t).flex_1().min_w(0).truncate())
+      .child(navigationButtons(view, 'panel-nav', nav, t))
+      .child(backdropButton(view, 'image-backdrop', backdrop, t)));
+}
+
 export function fileBody(view, f, t) {
+  if (f.mode === 'raster' || f.mode === 'image') return rasterBody(view, f, t);
   if (!f.content || f.content.error) return label(f.content?.error ?? 'Loading file…', t).p(12);
   const body = div().id('file-body').flex_1().min_h(0).relative();
   view.trackSelection(body, f);
@@ -113,16 +184,23 @@ export function fileBody(view, f, t) {
   const { frontmatter, blocks } = f.content.document;
   const id = `preview-${f.path}`, scale = view.session.previewZoom / 100;
   const width = Math.max(1, view.width - 24), fontSize = 13 * scale;
-  const wide = blocks.some(block => block.kind === 'diagram' && !f.diagramMode.has(block.id) &&
-    diagramLayout(f.graphics.get(block.id), width, scale).width > width);
+  const wide = blocks.some(block => {
+    if (block.kind === 'image') return inlineImageLayout(f.inline.visible.get(block.path)?.image, width, scale).width > width;
+    return block.kind === 'diagram' && !f.diagramMode.has(block.id) && diagramLayout(f.graphics.get(block.id), width, scale).width > width;
+  });
   const viewport = v_flex().id(id).absolute().inset_0();
   const content = zoomGestures((wide ? viewport.overflow_scroll() : viewport.overflow_y_scroll()).px(11).pt(6).pb(14)
     .items_start().gap(10).text_size(fontSize), (cx, action, amount) => view.setPreviewZoom(cx, action, amount))
     .when(Boolean(frontmatter), el => el.child(metadata(frontmatter, t, scale).w(width)))
     .when(!blocks.length && !frontmatter, el => el.child(label('Empty Markdown file', t)))
-    .children(blocks.map(block => block.kind === 'diagram' ? diagram(view, f, block, t, width, scale, fontSize)
-      : div().w(width).flex_none().min_w(0).text_size(fontSize).child(TextView.markdown(`preview-${f.path}-${block.id}`, block.text)
-        .text_size(fontSize).raw_html(false).selectable(true).on_selection_change((s, cx) => view.previewSelection(f, block, s, cx)))));
+    .children(blocks.map(block => {
+      if (block.kind === 'diagram') return diagram(view, f, block, t, width, scale, fontSize);
+      if (block.kind === 'image') return inlineImageCard(view, f, block, t, width, scale);
+      // TextView retains the original prose. This mod has no network grant
+      // for native Markdown images, and raw HTML remains literal.
+      return div().w(width).flex_none().min_w(0).text_size(fontSize).child(TextView.markdown(`preview-${f.path}-${block.id}`, block.text)
+        .text_size(fontSize).raw_html(false).selectable(true).on_selection_change((s, cx) => view.previewSelection(f, block, s, cx)));
+    }));
   return scrollbars(body.child(content), id, wide);
 }
 
@@ -130,33 +208,34 @@ function localPoint(event) {
   return event.local_position ?? (event.bounds && { x: event.position.x - event.bounds.x, y: event.position.y - event.bounds.y });
 }
 
-export function lightboxCanvas(view, asset, t) {
+export function lightboxCanvas(view, state, t, backdrop) {
   const lb = view.lightbox;
-  const ready = asset?.status === 'graphic';
   const canvas = div().id('lightbox-canvas').relative().flex_1().min_h(0).min_w(0).overflow_hidden()
     .on_size_change((size, cx) => view.resizeDiagramViewport(size, cx))
     .on_mouse_down('left', (event, cx) => {
       cx.stop_propagation();
       view.lightboxFocus.focus();
-      if (!ready) return;
+      if (!state.ready) return;
       if (event.click_count === 2) view.setLightboxZoom(cx, 'fit');
-      else { lb.startDrag(view.diagramPoint(event.position)); cx.notify(); }
+      else if (lb.startPan(view.diagramPoint(event.position))) cx.notify();
     });
-  if (!ready) return canvas.child(v_flex().size_full().items_center().justify_center()
-    .child(label(asset?.notice ?? 'Rendering Mermaid…', t)));
-  const { x, y, width, height } = lb.transform(asset, view.diagramViewport);
-  const draw = a => image(a.path).absolute().left(x).top(y).w(width).h(height);
-  const preview = lb.state.preview;
-  // Leave the small raster under the upgraded one in case native decode takes
-  // another frame. Both share the exact same transform and opaque background.
-  if (preview && preview.path !== asset.path) canvas.child(draw(preview));
-  canvas.child(draw(asset));
+  if (!state.ready) return canvas.child(v_flex().size_full().items_center().justify_center()
+    .child(label(state.notice ?? 'Loading…', t)));
+  const { x, y, width, height } = state.frame;
+  if (backdrop) canvas.child(imageOnBackdrop(state.asset, width, height, backdrop).absolute().left(x).top(y));
+  else {
+    const draw = a => image(a.path).absolute().left(x).top(y).w(width).h(height);
+    // Leave the small raster under the upgraded one in case native decode takes
+    // another frame. Both share the exact same transform and opaque background.
+    if (state.previewAsset && state.previewAsset.path !== state.asset.path) canvas.child(draw(state.previewAsset));
+    canvas.child(draw(state.asset));
+  }
   zoomGestures(
-    (lb.drag ? canvas.cursor_grabbing() : canvas.cursor_grab())
+    (state.dragging ? canvas.cursor_grabbing() : canvas.cursor_grab())
       .on_window_mouse_move((event, cx) => {
-        if (lb.moveDrag(view.diagramPoint(event.position), event.pressed_button === 'left')) cx.notify();
+        if (lb.movePan(view.diagramPoint(event.position), event.pressed_button === 'left')) cx.notify();
       }).on_window_mouse_up('left', (_event, cx) => {
-        if (lb.endDrag()) cx.notify();
+        if (lb.endPan()) cx.notify();
       }),
     (cx, action, amount, point) => view.setLightboxZoom(cx, action, amount, point),
     { requireModifier: false, anchor: true },
@@ -182,9 +261,21 @@ function previewZoomButtons(view, t) {
     .child(button('preview-zoom-in', '+', t, adjust('in')));
 }
 
+function rasterZoomButtons(view, f, t) {
+  const adjust = action => (_e, cx) => view.setRasterZoom(cx, action);
+  const percent = f.rasterZoom.percentLabel(f.content.image, view.rasterViewport);
+  return h_flex().flex_none().items_center().gap(2)
+    .child(button('raster-zoom-out', '−', t, adjust('out')))
+    .child(button('raster-zoom-fit', `${percent}% · Fit`, t, adjust('fit'), f.rasterZoom.isFit))
+    .child(button('raster-zoom-in', '+', t, adjust('in')))
+    .child(button('raster-zoom-reset', '100%', t, adjust('reset')));
+}
+
 export function panel(view, t, bare) {
   const f = view.session.file, root = view.session.context?.cwd;
-  const preview = f?.mode === 'preview', compact = view.width < 320;
+  const preview = f?.mode === 'preview', raster = f?.mode === 'raster' || f?.mode === 'image';
+  const compact = view.width < (raster && f.svg ? 390 : 320);
+  const rasterReady = raster && Boolean(f.content?.image);
   return v_flex().id('file-enhance-md').size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
     .on_size_change((size, cx) => view.resize(size, cx))
     .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
@@ -197,12 +288,16 @@ export function panel(view, t, bare) {
     .child(f ? v_flex().flex_1().min_h(0)
       .child(v_flex().flex_none().border_b(1).border_color(t.border)
         .child(h_flex().h(31).flex_none().px(9).gap(4).items_center()
-          .child(f.markdown ? button('file-view', preview ? 'Source View' : 'Preview', t, (_e, cx) => view.toggleView(cx)) : label('Source View', t).truncate())
+          .when(f.markdown || f.svg, el => el.child(button('file-view', f.mode === 'source' ? 'Preview' : 'Source View', t, (_e, cx) => view.toggleView(cx))))
+          .when(!f.markdown && !f.svg && (!raster || compact || !rasterReady), el => el.child(label(raster ? 'Image Preview' : 'Source View', t).truncate()))
+          .when(rasterReady && !compact, el => el.child(rasterZoomButtons(view, f, t)))
           .when(preview && !compact, el => el.child(previewZoomButtons(view, t)))
           .child(div().flex_1().min_w(0))
           .child(button('file-reference', 'Reference', t, (_e, cx) => view.send(cx, 'insert'), true, true))
           .child(button('file-copy', 'Copy', t, (_e, cx) => view.send(cx, 'copy'), false, true)))
-        .when(preview && compact, el => el.child(h_flex().h(28).px(9).items_center().child(previewZoomButtons(view, t)))))
-      .when(Boolean(f.content?.truncated), el => el.child(label('Preview limited to the first 400,000 characters.', t).px(11).py(4)))
+        .when(preview && compact, el => el.child(h_flex().h(28).px(9).items_center().child(previewZoomButtons(view, t))))
+        .when(rasterReady && compact, el => el.child(h_flex().h(28).px(9).items_center().child(rasterZoomButtons(view, f, t)))))
+      .when(Boolean(f.content?.prefix || f.content?.truncated), el => el.child(label(f.content.prefix
+        ? 'Large SVG · showing the beginning of the source.' : 'Preview limited to the first 400,000 characters.', t).px(11).py(4)))
       .child(fileBody(view, f, t)) : browser(view, t));
 }

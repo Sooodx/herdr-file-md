@@ -1,3 +1,5 @@
+import { inlineImage } from './inline-images.js';
+
 // All offsets are UTF-16 and all ranges are half-open; line coordinates are inclusive.
 export function linesOf(text) {
   const lines = [];
@@ -35,7 +37,7 @@ function metadataOf(lines) {
   return fields;
 }
 
-export function parseDocument(text, truncated = false) {
+export function parseDocument(text, truncated = false, filePath = '') {
   const lines = linesOf(text), blocks = [];
   const pos = i => lines[i]?.offset ?? text.length;
   let first = 0, frontmatter = null;
@@ -56,8 +58,27 @@ export function parseDocument(text, truncated = false) {
   // Quoted and indented code stay in the Markdown TextView.
   let proseStart = first;
   for (let i = first; i < lines.length; i++) {
-    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lines[i].text);
-    if (!open || (open[1][0] === '`' && open[2].includes('`'))) continue;
+    const line = lines[i].text;
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!open || (open[1][0] === '`' && open[2].includes('`'))) {
+      // These literal HTML sections can contain otherwise standalone-looking
+      // lines. Leave them (and all ordinary raw HTML) in the prose renderer.
+      const raw = /^ {0,3}(<!--|<!\[CDATA\[|<img(?=[\s/>]|$)|<(pre|style|script|textarea)(?=[\s>]|$))/i.exec(line);
+      if (raw) {
+        const close = raw[1] === '<!--' ? /-->/ : raw[1] === '<![CDATA[' ? /\]\]>/ :
+          raw[2] ? new RegExp(`</${raw[2]}\\s*>`, 'i') : />/;
+        while (i < lines.length && !close.test(lines[i].text)) i++;
+        continue;
+      }
+      const image = (!truncated || i + 1 < lines.length) && inlineImage(line, filePath);
+      if (image) {
+        prose(proseStart, i);
+        blocks.push({ kind: 'image', id: `i${i}`, start: pos(i), end: pos(i + 1), startLine: i + 1,
+          endLine: i + 1, ...image });
+        proseStart = i + 1;
+      }
+      continue;
+    }
     let close = i + 1;
     const endFence = new RegExp(`^ {0,3}${open[1][0]}{${open[1].length},}[ \\t]*$`);
     while (close < lines.length && !endFence.test(lines[close].text)) close++;
@@ -76,11 +97,11 @@ export function parseDocument(text, truncated = false) {
   return { frontmatter, blocks };
 }
 
-const aliases = { md: 'markdown', ts: 'js', tsx: 'js', mts: 'js', cts: 'js', jsx: 'js', mjs: 'js', toml: 'yaml', jsonc: 'json', svelte: 'html', vue: 'html' };
+const aliases = { md: 'markdown', ts: 'js', tsx: 'js', mts: 'js', cts: 'js', jsx: 'js', mjs: 'js', toml: 'yaml', jsonc: 'json', svelte: 'html', vue: 'html', svg: 'html' };
 export function fileType(path) {
   const name = path.split('/').at(-1).toLowerCase();
   const ext = /\.([a-z0-9_+-]+)$/.exec(name)?.[1] ?? 'txt';
-  return { markdown: ext === 'md' || ext === 'markdown', language: ext, syntax: aliases[ext] ?? ext };
+  return { markdown: ext === 'md' || ext === 'markdown', language: ext === 'svg' ? 'xml' : ext, syntax: aliases[ext] ?? ext };
 }
 
 export function fileContent(path, text, error = null) {
@@ -94,5 +115,5 @@ export function fileContent(path, text, error = null) {
   const truncated = full > text.length;
   const type = fileType(path);
   return { ...type, text, truncated, lines: linesOf(text), editorText: text.replace(/\r\n?/g, '\n'),
-    document: type.markdown ? parseDocument(text, truncated) : null };
+    document: type.markdown ? parseDocument(text, truncated, path) : null };
 }

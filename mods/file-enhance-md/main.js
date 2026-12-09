@@ -2,28 +2,36 @@ import { View, div } from 'gpui-kit';
 import { EditorState, InputState, h_flex, v_flex } from 'gpui-base';
 import { checking, props, settings, theme, window } from 'herdr';
 import { FileSession } from './core/session.js';
-import { LightboxSession } from './core/lightbox.js';
+import { arrowDirection, LIGHTBOX_HEADER, LightboxSession } from './core/lightbox.js';
+import { imagePreview } from './core/raster.js';
 import { dispatchReference } from './core/reference.js';
-import { appViewport, dismissOverlay, hostScope, loadLightboxWindowSize, loadPreviewZoom,
-  saveLightboxWindowSize, savePreviewZoom, sharedDiagramAssets, showOverlay } from './host.js';
-import { button, label, lightboxCanvas, lightboxResizeHandles, panel } from './ui.js';
-
-const LIGHTBOX_HEADER = 43;
+import { appViewport, dismissOverlay, hostScope, imageBackdrop, loadLightboxWindowSize, loadPreviewZoom,
+  saveLightboxWindowSize, savePreviewZoom, sharedDiagramAssets, sharedRasterCache, showOverlay } from './host.js';
+import { backdropButton, button, label, lightboxCanvas, lightboxResizeHandles, navigationButtons, panel } from './ui.js';
 
 export default class FileEnhanceMarkdown extends View {
   init(_props, cx) {
     this.options = props() ?? {};
     if (this.options.overlayMode === 'selection-popup') return;
     if (this.options.overlayMode === 'lightbox') {
-      this.lightbox = new LightboxSession(sharedDiagramAssets());
-      this.lightboxFocus = cx.focus_handle();
-      if (!checking()) this.lightboxFocus.focus();
       this.diagramInputScale = settings().zoom || 1;
-      this.lightbox.sizeWindow(appViewport(this.diagramInputScale), loadLightboxWindowSize());
-      this.measureDiagramWindow();
+      this.lightbox = new LightboxSession(this.options, {
+        assets: sharedDiagramAssets(),
+        cache: sharedRasterCache(),
+        savedSize: loadLightboxWindowSize(),
+        viewport: appViewport(this.diagramInputScale),
+      });
+      this.lightboxFocus = cx.focus_handle();
+      if (!checking()) {
+        this.lightboxFocus.focus();
+        this.lightbox.start(hostScope(cx));
+        if (this.lightbox.hasPolling && window()?.visible !== false) this.startPolling(cx);
+      }
       return;
     }
-    this.session = new FileSession(loadPreviewZoom(), sharedDiagramAssets());
+    this.session = new FileSession(loadPreviewZoom(), sharedDiagramAssets(), sharedRasterCache());
+    this.imageFocus = cx.focus_handle();
+    this.rasterViewport = { width: 340, height: 280 };
     this.width = 340;
     this.input = InputState.new({ placeholder: 'File Filter…' });
     this.input.on('focus', (_e, cx) => { this.filterFocused = true; cx.notify(); });
@@ -42,6 +50,7 @@ export default class FileEnhanceMarkdown extends View {
     this.stopPolling();
     this.session?.close();
     this.lightbox?.close();
+    this.imageFocus?.release();
     this.input?.release();
     this.editor?.release();
     this.lightboxFocus?.release();
@@ -54,7 +63,8 @@ export default class FileEnhanceMarkdown extends View {
     if (this.pollTask && !this.pollTask.is_done()) return;
     this.pollTask = cx.timer.every(500, cx => {
       if (window()?.visible === false) { this.stopPolling(); return; }
-      this.session.poll(this.host(cx), this.editorRange());
+      if (this.lightbox) this.lightbox.poll(hostScope(cx));
+      else this.session.poll(this.host(cx), this.editorRange());
     });
   }
 
@@ -85,16 +95,7 @@ export default class FileEnhanceMarkdown extends View {
 
   resizeDiagramViewport({ width, height }, cx) {
     const zoom = this.diagramInputScale = settings().zoom || 1;
-    width = Math.floor(width / zoom); height = Math.floor(height / zoom);
-    if (width === this.diagramViewport.width && height === this.diagramViewport.height) return;
-    this.diagramViewport = { width, height };
-    cx.notify();
-  }
-
-  measureDiagramWindow() {
-    const { width, height } = this.lightbox.windowSize;
-    // Fit updates in the same frame as a drag, before the canvas reports its layout.
-    this.diagramViewport = { width, height: Math.max(1, height - LIGHTBOX_HEADER) };
+    if (this.lightbox.setCanvasSize({ width: width / zoom, height: height / zoom })) cx.notify();
   }
 
   startWindowResize(edge, event, cx) {
@@ -104,17 +105,28 @@ export default class FileEnhanceMarkdown extends View {
   }
 
   moveWindowResize(event, cx) {
-    if (!this.lightbox.resize) return;
-    if (event.pressed_button !== 'left') { this.finishWindowResize(); return; }
-    if (this.lightbox.moveResize(this.diagramPoint(event.position), this.windowViewport)) {
-      this.measureDiagramWindow();
-      cx.notify();
-    }
+    const { changed, finished } = this.lightbox.moveResize(
+      this.diagramPoint(event.position), event.pressed_button === 'left', this.windowViewport);
+    if (finished) saveLightboxWindowSize(finished);
+    if (changed) cx.notify();
   }
 
   finishWindowResize() {
     const size = this.lightbox.finishResize();
     if (size) saveLightboxWindowSize(size);
+  }
+
+  measureRaster({ width, height }, cx) {
+    const zoom = settings().zoom || 1;
+    width = Math.max(1, Math.floor(width / zoom)); height = Math.max(1, Math.floor(height / zoom));
+    if (width === this.rasterViewport.width && height === this.rasterViewport.height) return;
+    this.rasterViewport = { width, height };
+    cx.notify();
+  }
+
+  setRasterZoom(cx, action, amount) {
+    const f = this.session.file, asset = f?.content?.image;
+    if (asset && f.rasterZoom?.change(action, asset, this.rasterViewport, amount)) cx.notify();
   }
 
   setPreviewZoom(cx, action, amount) {
@@ -130,9 +142,7 @@ export default class FileEnhanceMarkdown extends View {
   }
 
   setLightboxZoom(cx, action, amount, anchor) {
-    const before = this.lightbox.zoom, offset = this.lightbox.offset;
-    this.lightbox.setZoom(action, this.lightbox.state?.asset, this.diagramViewport, amount, this.diagramPoint(anchor));
-    if (before !== this.lightbox.zoom || offset !== this.lightbox.offset) cx.notify();
+    if (this.lightbox.zoom(action, amount, this.diagramPoint(anchor))) cx.notify();
   }
 
   clearFilter(cx) {
@@ -145,7 +155,11 @@ export default class FileEnhanceMarkdown extends View {
   choose(row, cx) {
     const host = this.host(cx);
     if (row.dir) this.session.toggleFolder(row.path, host);
-    else { this.input.blur(); this.session.open(row.path, host); }
+    else {
+      this.input.blur();
+      this.session.open(row.path, host);
+      if (imagePreview(this.session.file)) this.imageFocus.focus();
+    }
     cx.notify();
   }
 
@@ -161,7 +175,8 @@ export default class FileEnhanceMarkdown extends View {
     dismissOverlay(this.popup);
     this.popup = null;
     this.editor?.blur();
-    this.session.toggleView(hostScope(cx));
+    this.session.toggleView(this.host(cx));
+    if (imagePreview(this.session.file)) this.imageFocus.focus();
     cx.notify();
   }
 
@@ -256,6 +271,42 @@ export default class FileEnhanceMarkdown extends View {
       startLine: block.startLine, endLine: block.endLine, previewAsset: this.session.lightboxSeed(block) });
   }
 
+  openInlineImage(file, block, cx) {
+    const options = this.session.inlineViewer(file, block, this.host(cx));
+    if (options) showOverlay('window', options);
+  }
+
+  openImageViewer(file, cx) {
+    const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const link = this.session.linkImageViewer(token, file, this.host(cx));
+    if (link) showOverlay('window', { overlayMode: 'lightbox', path: file.path, imageAsset: file.content.image, imageNavigation: link });
+  }
+
+  stepImage(direction, cx) {
+    const stepped = this.lightbox ? this.lightbox.step(direction, hostScope(cx))
+      : this.session.stepImage(direction, this.host(cx));
+    if (stepped) {
+      (this.lightboxFocus ?? this.imageFocus).focus();
+      cx.notify();
+    }
+  }
+
+  imageKey(event, cx) {
+    const direction = arrowDirection(event.key), m = event.modifiers;
+    if (!direction || m.control || m.alt || m.shift || m.platform || this.filterFocused ||
+        !this.imageFocus.is_focused() || !imagePreview(this.session.file)) return;
+    cx.stop_propagation();
+    this.stepImage(direction, cx);
+  }
+
+  imageBackdrop() { return { mode: imageBackdrop.get(), dark: settings().dark !== false }; }
+
+  cycleImageBackdrop(cx) {
+    this.lightboxFocus?.focus();
+    imageBackdrop.cycle();
+    cx.notify();
+  }
+
   overlay(cx, t) {
     const p = this.options;
     const close = () => dismissOverlay(p.overlay);
@@ -268,27 +319,39 @@ export default class FileEnhanceMarkdown extends View {
     }
     this.diagramInputScale = settings().zoom || 1;
     this.windowViewport = appViewport(this.diagramInputScale);
-    if (this.lightbox.sizeWindow(this.windowViewport)) this.measureDiagramWindow();
-    const { width, height } = this.lightbox.windowSize;
-    const asset = this.lightbox.prepare({ source: p.source }, p.previewAsset, hostScope(cx));
-    const scale = this.lightbox.percent(asset, this.diagramViewport);
-    const percent = scale < 1 ? Number(scale.toPrecision(2)) : Math.round(scale);
+    this.lightbox.sizeWindow(this.windowViewport);
+    if (this.lightbox.hasPolling && !checking()) {
+      if (window()?.visible === false) this.stopPolling();
+      else this.startPolling(cx);
+    }
+    const state = this.lightbox.view(hostScope(cx));
+    const backdrop = state.showBackdrop ? this.imageBackdrop() : null;
+    const { width, height } = state.windowSize;
     const adjust = action => (_e, cx) => { this.lightboxFocus.focus(); this.setLightboxZoom(cx, action); };
     const root = v_flex().id('diagram-lightbox').relative().w(width).h(height).flex_none().overflow_hidden()
       .bg(t.background).text_color(t.foreground).track_focus(this.lightboxFocus)
-      .on_key_down((event, cx) => { if (event.key === 'escape') { cx.stop_propagation(); close(); } })
+      .on_key_down((event, cx) => {
+        if (event.key !== 'escape' && !this.lightboxFocus.is_focused()) return;
+        const outcome = this.lightbox.handleKey(event, hostScope(cx));
+        if (!outcome) return;
+        cx.stop_propagation();
+        if (outcome === 'close') close();
+        else { this.lightboxFocus.focus(); cx.notify(); }
+      })
       .on_window_mouse_move((event, cx) => this.moveWindowResize(event, cx))
       .on_window_mouse_up('left', () => this.finishWindowResize())
-      .child(h_flex().id('lightbox-titlebar').h(LIGHTBOX_HEADER).px(13).gap(6).flex_none().items_center().bg(t.raised)
+      .child(h_flex().id('lightbox-titlebar').h(LIGHTBOX_HEADER).px(state.compact ? 6 : 13).gap(state.compact ? 3 : 6).flex_none().items_center().bg(t.raised)
         .cursor_move().on_mouse_down('left', () => this.lightboxFocus.focus())
-        .child(div().font_semibold().min_w(0).truncate().child(asset?.title ?? 'Diagram'))
-        .child(label(`${p.path}:${p.startLine}–${p.endLine}`, t).flex_1().min_w(0).truncate())
+        .when(Boolean(state.title), el => el.child(div().font_semibold().min_w(0).truncate().child(state.title)))
+        .child(label(state.subtitle, t).flex_1().min_w(0).truncate())
+        .when(Boolean(state.navigation), el => el.child(navigationButtons(this, 'viewer-nav', state.navigation, t, true)))
         .child(button('lightbox-zoom-out', '−', t, adjust('out'), false, true))
-        .child(button('lightbox-zoom-fit', `${percent}% · Fit`, t, adjust('fit'), this.lightbox.zoom === null && this.lightbox.fitFactor === 1, true))
+        .child(button('lightbox-zoom-fit', state.compact ? `${state.percent}%` : `${state.percent}% · Fit`, t, adjust('fit'), state.isFit, true))
         .child(button('lightbox-zoom-in', '+', t, adjust('in'), false, true))
         .child(button('lightbox-zoom-reset', '100%', t, adjust('reset'), false, true))
-        .child(button('lightbox-close', 'Close  Esc', t, close, false, true)))
-      .child(lightboxCanvas(this, asset, t));
+        .when(Boolean(backdrop), el => el.child(backdropButton(this, 'lightbox-backdrop', backdrop, t, true)))
+        .child(button('lightbox-close', state.compact ? '×' : 'Close  Esc', t, close, false, true)))
+      .child(lightboxCanvas(this, state, t, backdrop));
     return lightboxResizeHandles(root, this, t, LIGHTBOX_HEADER);
   }
 
@@ -297,6 +360,7 @@ export default class FileEnhanceMarkdown extends View {
     if (this.options.overlayMode) return this.overlay(cx, t);
     if (!checking()) {
       this.syncLocation(cx);
+      this.session.syncImageViewer(this.host(cx));
       if (window()?.visible === false) this.stopPolling();
       else this.startPolling(cx);
       this.session.prepareGraphics(hostScope(cx));
