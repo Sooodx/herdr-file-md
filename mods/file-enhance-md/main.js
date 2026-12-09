@@ -324,7 +324,9 @@ export default class FileEnhanceMarkdown extends View {
       if (window()?.visible === false) this.stopPolling();
       else this.startPolling(cx);
     }
-    const state = this.lightbox.view(hostScope(cx));
+    const host = hostScope(cx);
+    this.lightbox.prepare(host);
+    const state = this.lightbox.view(host);
     const backdrop = state.showBackdrop ? this.imageBackdrop() : null;
     const { width, height } = state.windowSize;
     const adjust = action => (_e, cx) => { this.lightboxFocus.focus(); this.setLightboxZoom(cx, action); };

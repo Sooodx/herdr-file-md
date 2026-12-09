@@ -71,6 +71,7 @@ export function rasterHost({ appHome, checking, exec, nativeWindows }) {
     decodeUtf8: bytes => Buffer.from(bytes).toString('utf8'),
     encodeUtf8: text => Buffer.from(text, 'utf8'),
     listRasterCache: async () => { live(); await mkdir(dir(), { recursive: true }); return readdir(dir()); },
+    hasRasterCache: async name => { live(); return (await readdir(dir())).includes(name); },
     readRasterCache: async name => { live(); return readFile(`${dir()}/${name}`); },
     writeRasterCache: async (name, bytes) => { live(); await writeFile(`${dir()}/${name}`, bytes); },
     removeRasterCache: async name => { live(); await unlink(`${dir()}/${name}`); },

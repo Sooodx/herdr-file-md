@@ -62,7 +62,7 @@ export class LightboxSession {
   get hasPolling() { return this.mode === 'standalone-image'; }
 
   validLocation(host) {
-    return !this.closed && !host.checking() && this.mode === 'standalone-image' &&
+    return this.mode === 'standalone-image' && !this.closed && !host.checking() &&
       locationKey(host.location()) === this.link.key;
   }
 
@@ -138,8 +138,8 @@ export class LightboxSession {
     return active && (active.size.width !== size.width || active.size.height !== size.height) ? size : null;
   }
 
-  activeAsset() {
-    if (this.mode === 'standalone-image') return this.target ? null : this.content.image;
+  activeAsset(target = this.target) {
+    if (this.mode === 'standalone-image') return target ? null : this.content.image;
     if (this.mode === 'inline-image') return this.options.imageAsset;
     return this.diagramState?.asset ?? null;
   }
@@ -198,23 +198,30 @@ export class LightboxSession {
         this.refreshing = false;
         if (this.refreshAgain) {
           this.refreshAgain = false;
-          this.refresh(task);
+          if (task.active()) this.refresh(task);
+          else this.pollAt = 0;
         }
       }
     });
   }
 
   step(direction, host) {
-    const nav = this.navigation(host), path = direction === -1 ? nav?.previous : direction === 1 ? nav?.next : null;
+    const nav = this.navigation(host);
+    if (!nav || (direction !== -1 && direction !== 1)) return false;
+    const path = direction === -1 ? nav.previous : nav.next;
     if (!path) return false;
-    const target = this.target = { path }, location = host.location();
+    const target = { path }, location = host.location();
+    this.target = target;
     host.spawn(async task => {
       if (this.target !== target) return;
-      if (!this.validLocation(task)) { this.target = null; return; }
-      const content = await loadImagePreview(task, this.cache, location, path, this.path === path ? this.content : null);
+      const previous = this.path === path ? this.content : null;
+      const content = this.validLocation(task) ? await loadImagePreview(task, this.cache, location, path, previous) : null;
       if (this.target !== target) return;
       this.target = null;
-      if (!content || !this.validLocation(task)) return;
+      if (!content || !this.validLocation(task)) {
+        if (!this.closed) task.changed();
+        return;
+      }
       this.path = path;
       this.content = content;
       this.viewport.change('fit');
@@ -231,12 +238,13 @@ export class LightboxSession {
     return this.step(direction, host) ? 'stepped' : null;
   }
 
-  prepareDiagram(host) {
+  prepare(host) {
+    if (this.mode !== 'diagram' || this.closed || host.checking()) return;
     const palette = diagramPalette(host.theme(), host.dark()), key = JSON.stringify(palette);
-    if (this.diagramState?.palette === key) return this.diagramState.asset;
+    if (this.diagramState?.palette === key) return;
     const preview = matchingPreview(this.options.previewAsset, key) ? this.options.previewAsset : null;
-    const state = this.diagramState = { palette: key, asset: preview, preview };
-    if (host.checking()) return state.asset;
+    const state = { palette: key, asset: preview, preview };
+    this.diagramState = state;
     const block = { source: this.options.source };
     host.spawn(async task => {
       if (preview) await task.sleep(60); // Let the already-rasterized inline asset paint first.
@@ -247,23 +255,24 @@ export class LightboxSession {
       state.asset = upgraded;
       task.changed();
     });
-    return state.asset;
   }
 
   view(host) {
-    const asset = this.mode === 'diagram' ? this.prepareDiagram(host) : this.activeAsset();
-    const ready = this.isReady(asset);
     const navigation = this.navigation(host);
+    // Only a navigable viewer can show a pending step; otherwise keep the last settled image.
+    const target = navigation ? this.target : null;
+    const asset = this.activeAsset(target);
+    const ready = this.isReady(asset);
     const compact = Boolean(navigation && this.windowSize.width < 460);
-    const path = this.mode === 'standalone-image' ? (this.target?.path ?? this.path) : this.options.path;
+    const path = this.mode === 'standalone-image' ? (target?.path ?? this.path) : this.options.path;
     const subtitle = this.isImage ? path : `${path}:${this.options.startLine}–${this.options.endLine}`;
     const notice = this.mode === 'standalone-image'
-      ? (this.target ? 'Loading image…' : this.content.error ?? null)
+      ? (target ? 'Loading image…' : this.content.error ?? null)
       : (ready ? null : asset?.notice ?? (this.isImage ? 'Loading image…' : 'Rendering Mermaid…'));
     return {
       mode: this.mode,
-      windowSize: this.windowSize,
-      canvasViewport: this.canvasViewport,
+      windowSize: { ...this.windowSize },
+      canvasViewport: { ...this.canvasViewport },
       title: this.isImage ? null : (asset?.title ?? 'Diagram'),
       subtitle,
       compact,
@@ -274,8 +283,8 @@ export class LightboxSession {
       ready,
       dragging: this.viewport.dragging,
       notice,
-      asset,
-      previewAsset: this.mode === 'diagram' ? (this.diagramState?.preview ?? null) : null,
+      asset: asset ? { ...asset } : asset,
+      previewAsset: this.diagramState?.preview ? { ...this.diagramState.preview } : null,
       frame: ready ? this.viewport.transform(asset, this.canvasViewport) : null,
     };
   }

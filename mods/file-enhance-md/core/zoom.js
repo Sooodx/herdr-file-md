@@ -86,11 +86,11 @@ export class ViewportZoom {
     if (!asset?.width || !asset?.height) return false;
     const fit = this.fit(asset, viewport), current = this.percent(asset, viewport);
     // For huge assets, step up from the fitted overview instead of jumping
-    // straight to 25%. Below 25% this stays relative to Fit; once manual zoom
-    // begins its normal floor still applies.
+    // straight to 25%. A resize can land at 25% without leaving the overview;
+    // zoom-out must still be able to return toward Fit in that case.
     let next;
-    if (current < LIGHTBOX_ZOOM.min) {
-      if (action === 'in') next = Math.min(LIGHTBOX_ZOOM.min, current * 1.25);
+    if (this.manual === null && fit < LIGHTBOX_ZOOM.min) {
+      if (action === 'in' && current < LIGHTBOX_ZOOM.min) next = Math.min(LIGHTBOX_ZOOM.min, current * 1.25);
       else if (action === 'out') next = Math.max(fit, current / 1.25);
       else next = changeZoom(current, { ...LIGHTBOX_ZOOM, min: fit }, action, amount);
     } else next = changeZoom(current, LIGHTBOX_ZOOM, action, amount);

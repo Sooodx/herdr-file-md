@@ -17,12 +17,19 @@ function equalBytes(a, b) {
 // The dedicated directory is its own index: names encode creation order and
 // byte count. This avoids a metadata file that can become stale after a crash.
 export class RasterCache {
+  async has(host, path) {
+    if (!path?.startsWith(`${rasterCacheDir}/`)) return false;
+    const name = path.slice(rasterCacheDir.length + 1);
+    return cacheName.test(name) && await host.hasRasterCache(name).catch(() => false);
+  }
+
   async publish(host, bytes, hash, ext) {
     if (host.checking()) return null;
     // Don't share pending filesystem promises between views: Herdr cancels the
     // owner on close. Another view may take over an abandoned job's lease.
     while (this.job && !this.job.task.is_done()) await host.sleep(15);
-    const job = this.job = {};
+    const job = {};
+    this.job = job;
     job.task = host.spawn(async task => {
       try { job.path = await this.store(task, bytes, hash, ext); }
       catch (error) { job.error = error; }
@@ -101,7 +108,9 @@ export async function loadRaster(host, cache, path, on, previous, prepare = prep
   if (stat.error) return { error: stat.error, blocked: stat.blocked };
   const { size, stamp } = stat;
   if (size > limit) return oversized(size);
-  if (previous?.image?.size === size && previous.image.stamp === stamp) return previous;
+  const sameStamp = previous?.image?.size === size && previous.image.stamp === stamp;
+  // Other previews share this bounded cache and can evict a still-referenced file.
+  if (sameStamp && await cache.has(host, previous.image.path)) return previous;
   let bytes;
   try { bytes = await readImageBytes(host, path, on, size, size, root); }
   catch { return { error: `Cannot read this image · ${formatBytes(size)}` }; }
@@ -110,7 +119,9 @@ export async function loadRaster(host, cache, path, on, previous, prepare = prep
   let hash;
   try { hash = host.hashRaster(bytes); }
   catch { return { error: `Cannot prepare image preview · ${formatBytes(size)}` }; }
-  if (previous?.image?.hash === hash) return { image: { ...previous.image, stamp } };
+  if (!sameStamp && previous?.image?.hash === hash && await cache.has(host, previous.image.path)) {
+    return { image: { ...previous.image, stamp } };
+  }
   let prepared;
   try { prepared = prepare(bytes, path, host); }
   catch (error) { return { error: `${error instanceof RangeError ? 'Corrupted or unsupported image' : error.message} · ${formatBytes(size)}` }; }
