@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_SIDEBAR_WIDTH,
+  DEFAULT_SPACE_COLOR,
   buildAgentModel,
   buildHelperTrees,
   cleanTitle,
@@ -10,6 +11,7 @@ import {
   mostUrgent,
   pruneHelperChoices,
   resolveSidebarSnap,
+  resolveSpaceColor,
   trackAgentChanges,
 } from '../mods/agents-enhance/core/agents.js';
 
@@ -165,6 +167,7 @@ test('buildAgentModel exposes exact local and remote agent IDs and builds priori
   assert.equal(blockedItem.id, 'vps/t7');
   assert.equal(blockedItem.title, 'backend');
   assert.equal(blockedItem.detail, 'Waiting for approval');
+  assert.equal(blockedItem.subtitle, 'Waiting for approval');
   assert.equal(blockedItem.duration, '2m');
   assert.equal(blockedItem.tooltip, 'vps/t7 · backend · Waiting for approval');
 
@@ -313,6 +316,79 @@ test('resolveSidebarSnap snaps dead-zone widths cleanly to rail or remembered ex
   assert.deepEqual(
     resolveSidebarSnap({ width: 112, railPx: 76, startedNarrow: true, rememberedWidth: 120 }),
     { action: 'expand', px: DEFAULT_SIDEBAR_WIDTH },
+  );
+});
+
+test('buildAgentModel resolves two-line subtitle with program fallback and avoids duplicates', () => {
+  const now = 5_000_000;
+  const unnamedTab = makeAgent({ address: 't1', space_name: 'herdr-file-md', title: 'Claude Code', status: 'working' });
+  const sameAsSpace = makeAgent({
+    address: 't2',
+    pane: 'p2',
+    space: 'sp2',
+    space_name: 'Claude Code',
+    tab: 'tab2',
+    title: 'Claude Code',
+    status: 'working',
+  });
+  const spaces = [
+    makeSpace('sp1', 'herdr-file-md', [{ id: 'tab1', name: '1', named: false }]),
+    makeSpace('sp2', 'Claude Code', [{ id: 'tab2', name: 'Claude Code', named: true }]),
+  ];
+
+  const priorityModel = buildAgentModel({
+    agents: [unnamedTab, sameAsSpace],
+    spaces,
+    groupedBySpace: false,
+    now,
+  });
+  const byId = new Map(priorityModel.sections[0].items.map(item => [item.id, item]));
+  assert.equal(byId.get('t1').detail, null);
+  assert.equal(byId.get('t1').subtitle, 'Claude Code');
+  assert.equal(byId.get('t2').subtitle, null);
+
+  const groupedModel = buildAgentModel({
+    agents: [unnamedTab],
+    spaces,
+    groupedBySpace: true,
+    now,
+  });
+  assert.equal(groupedModel.sections[0].items[0].subtitle, null);
+});
+
+test('resolveSpaceColor resolves theme tokens, hex overrides, and defaults cleanly', () => {
+  const theme = { ansi6: '#56b6c2', ansi3: '#e5c07b', accent: '#61afef' };
+  assert.equal(resolveSpaceColor(theme, 'ansi3'), '#e5c07b');
+  assert.equal(resolveSpaceColor(theme, '#ff8800'), '#ff8800');
+  assert.equal(resolveSpaceColor(theme, undefined), '#56b6c2');
+  assert.equal(resolveSpaceColor(theme, 'unknown'), '#56b6c2');
+  assert.equal(resolveSpaceColor({ accent: '#61afef' }, 'ansi3'), '#61afef');
+});
+
+test('buildAgentModel attaches space color tokens to priority items and grouped space sections', () => {
+  const now = 6_000_000;
+  const a1 = makeAgent({ address: 't1', space: 'sp1', space_name: 'herdr-file-md', status: 'working' });
+  const a2 = makeAgent({ address: 't2', pane: 'p2', space: 'sp2', space_name: 'backend', status: 'working', tab: 'tab2' });
+  const spaces = [
+    makeSpace('sp1', 'herdr-file-md'),
+    makeSpace('sp2', 'backend', [{ id: 'tab2', name: '1', named: false }]),
+  ];
+  const spaceColors = { sp1: 'ansi3' };
+
+  const priority = buildAgentModel({ agents: [a1, a2], spaces, spaceColors, groupedBySpace: false, now });
+  const items = new Map(priority.sections[0].items.map(item => [item.id, item]));
+  assert.equal(items.get('t1').spaceColorToken, 'ansi3');
+  assert.equal(items.get('t2').spaceColorToken, DEFAULT_SPACE_COLOR);
+  assert.equal(priority.sections[0].spaceId, null);
+  assert.equal(priority.sections[0].spaceColorToken, null);
+
+  const grouped = buildAgentModel({ agents: [a1, a2], spaces, spaceColors, groupedBySpace: true, now });
+  assert.deepEqual(
+    grouped.sections.map(s => [s.spaceId, s.spaceColorToken]),
+    [
+      ['sp1', 'ansi3'],
+      ['sp2', DEFAULT_SPACE_COLOR],
+    ],
   );
 });
 

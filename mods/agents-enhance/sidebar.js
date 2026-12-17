@@ -2,6 +2,7 @@ import { layout, run, setShared, shared, window } from 'herdr';
 import { DEFAULT_SIDEBAR_WIDTH, EXPANDED_MIN_WIDTH, resolveSidebarSnap } from './core/agents.js';
 
 export const SIDEBAR = { id: 'sidebar' };
+export const SPACES = { id: 'spaces' };
 export { DEFAULT_SIDEBAR_WIDTH };
 export const expanded = width => typeof width === 'number' && width >= EXPANDED_MIN_WIDTH;
 export const railWidth = () => (window()?.platform === 'macos' ? 76 : 44);
@@ -47,6 +48,17 @@ export function expandSidebar() {
     run('layout.show', SIDEBAR);
     run('layout.hide', MARGIN);
   }
+}
+
+export function spacesPanelState(root) {
+  const node = findNode(root, SPACES.id);
+  return { exists: Boolean(node), hidden: Boolean(node?.hidden) };
+}
+
+export function toggleSpacesPanel() {
+  const root = layout();
+  if (!findNode(root, SPACES.id)) return;
+  run('layout.toggle', SPACES);
 }
 
 export function applySidebarSnap({ startedNarrow = false, lastExpandedWidth = null } = {}) {

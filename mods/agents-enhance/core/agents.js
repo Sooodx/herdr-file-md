@@ -1,6 +1,12 @@
 export const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 export const SECTIONS = { blocked: 'Needs you', done: 'Done', working: 'Working', idle: 'Idle' };
+export const DEFAULT_SPACE_COLOR = 'ansi6';
 const STALE_MS = 30 * 86400000;
+
+export function resolveSpaceColor(theme, token) {
+  if (typeof token === 'string' && /^#[0-9a-f]{6}$/i.test(token)) return token;
+  return theme?.[token ?? DEFAULT_SPACE_COLOR] ?? theme?.[DEFAULT_SPACE_COLOR] ?? theme?.accent ?? null;
+}
 
 export const urgency = status => RANK[status] ?? 0;
 
@@ -195,6 +201,7 @@ export function buildAgentModel({
   terminals = [],
   panes = [],
   spaces = [],
+  spaceColors = {},
   focused = null,
   groupedBySpace = false,
   changed = {},
@@ -254,7 +261,7 @@ export function buildAgentModel({
   }
 
   const titles = labelsFor(ordered.map(({ agent }) => agent), panes, spaces);
-  const groups = pinned.length ? [{ id: 'pinned', label: 'Pinned', members: pinned, state: null }] : [];
+  const groups = pinned.length ? [{ id: 'pinned', label: 'Pinned', members: pinned, state: null, spaceId: null }] : [];
   for (const item of rest) {
     const { agent, state } = item;
     const section = state ?? 'idle';
@@ -266,11 +273,12 @@ export function buildAgentModel({
         label: byPriority ? SECTIONS[section] : agent.space_name,
         members: [item],
         state: byPriority ? section : null,
+        spaceId: byPriority ? null : agent.space,
       });
     }
   }
 
-  const sections = groups.map(({ id, label, members, state }) => {
+  const sections = groups.map(({ id, label, members, state, spaceId }) => {
     const idle = state === 'idle';
     const open = idle ? Boolean(idleOpen) : !foldedSections.has(id);
     const topStatus = mostUrgent(members.map(({ agent }) => agent.status));
@@ -285,12 +293,22 @@ export function buildAgentModel({
           const title = showSpaceTitle
             ? agent.space_name || entry.label
             : entry.detail ?? (/^\d+$/.test(entry.label) ? agent.program?.name || entry.label : entry.label);
+          const programName = agent.program?.name || null;
+          const subtitle = showSpaceTitle
+            ? (entry.detail && entry.detail !== title
+                ? entry.detail
+                : programName && programName !== title
+                  ? programName
+                  : null)
+            : null;
           const changedAt = changed[agent.address]?.at ?? clampTimestamp(agent.since, now) ?? now;
           return {
             agent,
             id: agent.address,
             title,
             detail: entry.detail,
+            subtitle,
+            spaceColorToken: spaceColors[agent.space] ?? DEFAULT_SPACE_COLOR,
             showSpaceTitle,
             idle: agent.status === 'idle' && !agent.focused,
             duration: formatAge(now - changedAt),
@@ -306,6 +324,8 @@ export function buildAgentModel({
       id,
       label,
       state,
+      spaceId,
+      spaceColorToken: spaceId ? (spaceColors[spaceId] ?? DEFAULT_SPACE_COLOR) : null,
       idle,
       open,
       count: members.length,

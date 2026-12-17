@@ -26,6 +26,8 @@ import {
   expanded,
   findNode,
   railWidth,
+  spacesPanelState,
+  toggleSpacesPanel,
 } from './sidebar.js';
 import { renderAgentsPanel } from './ui.js';
 
@@ -189,6 +191,8 @@ export default class AgentsEnhance extends View {
     this.lastWidth = width;
 
     const grouped = shared('agents.sort') === 'grouped';
+    const spaceColors = shared('space.colors') ?? {};
+    const spacesPanel = spacesPanelState(root);
     const currentAgents = agents();
     const now = Date.now();
 
@@ -209,6 +213,7 @@ export default class AgentsEnhance extends View {
       terminals: terminals(),
       panes: panes(),
       spaces: spaces(),
+      spaceColors,
       focused: focused(),
       groupedBySpace: grouped,
       changed: this.changed,
@@ -230,7 +235,7 @@ export default class AgentsEnhance extends View {
     return renderAgentsPanel(
       t,
       model,
-      { narrow, grouped, monoFont, hovered: this.hovered },
+      { narrow, grouped, monoFont, hovered: this.hovered, spacesPanel },
       {
         onWindowMouseMove: (event, cx) => {
           if (event.pressed_button === 'left') {
@@ -241,6 +246,7 @@ export default class AgentsEnhance extends View {
           }
         },
         onWindowMouseUp: (_event, cx) => this.finishPointerDrag(cx),
+        onToggleSpaces: toggleSpacesPanel,
         onOpenSort: () =>
           openOverlay({
             mod: 'agents',

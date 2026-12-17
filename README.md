@@ -38,8 +38,9 @@ A collection of read-only panel enhancement mods for [Herdr](https://herdr.dev):
 
 - **Enhanced Agents Panel (`mods/agents-enhance`)**
   - Independent drop-in replacement for only the sidebar `agents` block (`spaces`, `sidebar-top`, and `sidebar-footer` remain on Herdr's native `sheet-side` so upstream updates keep working automatically).
-  - Displays a compact, non-truncating monospace **Agent ID** badge (e.g., `t4`, `t1y`, `vps/t7`) right after the icon on every main agent and sub-agent (helper) row, plus ID-prefixed tooltips (including in narrow rail mode).
-  - Preserves all native `sheet-side` behavior with no extra interactions: Priority / Grouped-by-space sorting (sharing Herdr's native sort menu), pinning, helper trees with blocked-helper auto-unfold, foldable sections with persisted `Idle` state, narrow rail expansion (auto-snapping straight to rail width when narrowed below `160px`, with top breathing room and an active/idle divider), `setAgentOrder` navigation, and remote clock-skew-safe age tracking.
+  - **Two-line Priority cards & space-color sync**: in **Priority** view, each main agent renders as a compact two-line row—a crisp space-colored project title (`shared("space.colors")`) with duration/pin and status on line 1, and a borderless monospace **Agent ID** tag (`t4`, `t1y`, `vps/t7`), subtitle/program fallback, and helper fold button on line 2. In **Grouped by space** view, space section headers highlight with matching space color swatches while keeping compact single-line rows; sub-agent (helper) rows stay single-line with aligned tree connectors and monospace IDs.
+  - **One-click Spaces collapse**: adds a toggle button beside the Agents sort button (`layout.toggle { id: "spaces" }`) to hide or restore the `Spaces` section in place so `Agents` can use the full sidebar height, without modifying `sheet-side` or layout files.
+  - Preserves all native `sheet-side` behavior: Priority / Grouped-by-space sorting (sharing Herdr's native sort menu), pinning, helper trees with blocked-helper auto-unfold, foldable sections with persisted `Idle` state, narrow rail expansion (auto-snapping straight to rail width when narrowed below `160px`, with top breathing room and an active/idle divider), `setAgentOrder` navigation, and remote clock-skew-safe age tracking.
 
 ## Installation
 
