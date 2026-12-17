@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_SIDEBAR_WIDTH,
   buildAgentModel,
   buildHelperTrees,
   cleanTitle,
@@ -8,6 +9,7 @@ import {
   labelsFor,
   mostUrgent,
   pruneHelperChoices,
+  resolveSidebarSnap,
   trackAgentChanges,
 } from '../mods/agents-enhance/core/agents.js';
 
@@ -282,4 +284,52 @@ test('labelsFor disambiguates multiple unnamed tabs in the same space', () => {
   const map = labelsFor(agents, [], spaces);
   assert.equal(map.get('t1').detail, '1');
   assert.equal(map.get('t2').detail, '2');
+});
+
+test('resolveSidebarSnap snaps dead-zone widths cleanly to rail or remembered expanded width', () => {
+  // Expanded widths and exact rail width never snap.
+  assert.equal(resolveSidebarSnap({ width: 160, railPx: 44 }), null);
+  assert.equal(resolveSidebarSnap({ width: 220, railPx: 44 }), null);
+  assert.equal(resolveSidebarSnap({ width: 44, railPx: 44 }), null);
+  assert.equal(resolveSidebarSnap({ width: 44.5, railPx: 44 }), null);
+
+  // Dragging inward below 160px snaps straight to rail.
+  assert.deepEqual(
+    resolveSidebarSnap({ width: 145, railPx: 44, startedNarrow: false, rememberedWidth: 210 }),
+    { action: 'rail', px: 44 },
+  );
+
+  // Small outward nudge from rail bounces back to rail.
+  assert.deepEqual(
+    resolveSidebarSnap({ width: 64, railPx: 44, startedNarrow: true, rememberedWidth: 210 }),
+    { action: 'rail', px: 44 },
+  );
+
+  // Deliberate outward pull from rail expands back to remembered width (or default if invalid).
+  assert.deepEqual(
+    resolveSidebarSnap({ width: 80, railPx: 44, startedNarrow: true, rememberedWidth: 210 }),
+    { action: 'expand', px: 210 },
+  );
+  assert.deepEqual(
+    resolveSidebarSnap({ width: 112, railPx: 76, startedNarrow: true, rememberedWidth: 120 }),
+    { action: 'expand', px: DEFAULT_SIDEBAR_WIDTH },
+  );
+});
+
+test('buildAgentModel marks active vs idle railItems for rail divider placement', () => {
+  const now = 4_000_000;
+  const agents = [
+    makeAgent({ address: 't1', status: 'working', seq: 1 }),
+    makeAgent({ address: 't2', pane: 'p2', status: 'idle', pinned: true, seq: 2 }),
+    makeAgent({ address: 't3', pane: 'p3', status: 'idle', seq: 3 }),
+  ];
+  const model = buildAgentModel({ agents, rail: true, groupedBySpace: false, now });
+  assert.deepEqual(
+    model.railItems.map(r => [r.id, r.idle]),
+    [
+      ['t2', false], // pinned stays active side
+      ['t1', false],
+      ['t3', true],
+    ],
+  );
 });

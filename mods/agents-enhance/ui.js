@@ -320,12 +320,33 @@ function railRow(t, item, onFocus) {
     );
 }
 
+function railRows(t, items, byPriority, onFocus) {
+  const rows = [];
+  let sawActive = false;
+  let divided = false;
+  for (const item of items) {
+    if (byPriority && !divided && sawActive && item.idle) {
+      divided = true;
+      rows.push(
+        h_flex()
+          .flex_none()
+          .justify_center()
+          .my(3)
+          .child(div().w(20).h(1).bg(t.border)),
+      );
+    }
+    if (!item.idle) sawActive = true;
+    rows.push(railRow(t, item, onFocus));
+  }
+  return rows;
+}
+
 export function renderAgentsPanel(t, model, view, actions) {
   const { narrow, grouped, monoFont, hovered } = view;
   const rowContext = { monoFont, byPriority: model.byPriority, hovered };
 
   const rows = narrow
-    ? model.railItems.map(item => railRow(t, item, actions.onFocus))
+    ? railRows(t, model.railItems, model.byPriority, actions.onFocus)
     : model.sections.flatMap(section => [
         sectionHeader(t, section, model.byPriority, actions.onToggleSection),
         ...section.items.flatMap(item => [
@@ -340,6 +361,8 @@ export function renderAgentsPanel(t, model, view, actions) {
     .size_full()
     .min_h(0)
     .text_size(13)
+    .on_window_mouse_move((e, cx) => actions.onWindowMouseMove(e, cx))
+    .on_window_mouse_up('left', (e, cx) => actions.onWindowMouseUp(e, cx))
     .when(!narrow, el => el.child(agentsHeading(t, model, grouped, actions.onOpenSort)))
     .when(!narrow && model.totalCount === 0, el =>
       el.child(
@@ -358,6 +381,7 @@ export function renderAgentsPanel(t, model, view, actions) {
         .flex_1()
         .min_h(0)
         .px(narrow ? 0 : 8)
+        .when(narrow, el => el.mt(8).pt(2).gap(2))
         .overflow_y_scrollbar()
         .mode('hover')
         .children(rows),
@@ -370,10 +394,15 @@ export function renderAgentsPanel(t, model, view, actions) {
           .items_center()
           .justify_center()
           .child(
-            div()
+            h_flex()
               .id('agents-enhance-expand')
+              .w(32)
+              .h(22)
+              .rounded(6)
+              .items_center()
+              .justify_center()
               .text_color(t.dim)
-              .hover(s => s.text_color(t.foreground))
+              .hover(s => s.bg(t.hover).text_color(t.foreground))
               .cursor_pointer()
               .tooltip('Expand sidebar')
               .on_click(actions.onExpandSidebar)

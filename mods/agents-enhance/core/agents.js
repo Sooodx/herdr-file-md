@@ -164,6 +164,32 @@ export function applyPendingPins(list, pendingPins) {
   return { list: next, settled };
 }
 
+export const EXPANDED_MIN_WIDTH = 160;
+export const DEFAULT_SIDEBAR_WIDTH = 268;
+export const RAIL_EXPAND_PULL = 32;
+
+export function resolveSidebarSnap({
+  width,
+  railPx,
+  startedNarrow = false,
+  rememberedWidth = DEFAULT_SIDEBAR_WIDTH,
+  expandedMin = EXPANDED_MIN_WIDTH,
+  expandPull = RAIL_EXPAND_PULL,
+} = {}) {
+  if (typeof width !== 'number' || !Number.isFinite(width)) return null;
+  if (width >= expandedMin) return null;
+  if (Math.abs(width - railPx) <= 1) return null;
+  if (width < railPx) return { action: 'rail', px: railPx };
+  if (startedNarrow && width >= railPx + expandPull) {
+    const px =
+      typeof rememberedWidth === 'number' && Number.isFinite(rememberedWidth) && rememberedWidth >= expandedMin
+        ? rememberedWidth
+        : DEFAULT_SIDEBAR_WIDTH;
+    return { action: 'expand', px };
+  }
+  return { action: 'rail', px: railPx };
+}
+
 export function buildAgentModel({
   agents = [],
   terminals = [],
@@ -216,10 +242,11 @@ export function buildAgentModel({
       totalCount,
       blockedCount,
       byPriority,
-      railItems: ordered.map(({ agent }, index) => ({
+      railItems: ordered.map(({ agent, state }, index) => ({
         agent,
         id: agent.address,
         index,
+        idle: !agent.pinned && (state ?? 'idle') === 'idle',
         tooltip: [agent.address, agent.space_name, agent.tab_name].filter(Boolean).join(' · '),
       })),
       sections: [],

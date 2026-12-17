@@ -18,7 +18,15 @@ import {
   window,
 } from 'herdr';
 import { buildAgentModel, pruneHelperChoices, trackAgentChanges } from './core/agents.js';
-import { DEFAULT_SIDEBAR_WIDTH, SIDEBAR, expandSidebar, expanded, findNode } from './sidebar.js';
+import {
+  DEFAULT_SIDEBAR_WIDTH,
+  SIDEBAR,
+  applySidebarSnap,
+  expandSidebar,
+  expanded,
+  findNode,
+  railWidth,
+} from './sidebar.js';
 import { renderAgentsPanel } from './ui.js';
 
 const STORAGE_KEYS = {
@@ -50,12 +58,18 @@ export default class AgentsEnhance extends View {
     this.writingPins = new Set();
     this.changed = readJsonObject(STORAGE_KEYS.changed);
     this.timer = null;
+    this.dragging = false;
+    this.wasRail = false;
+    this.lastExpandedWidth = null;
+    this.lastWidth = null;
+    this.snapTimer = null;
 
     if (this.persist && window()?.visible !== false) this.startTimer(cx);
   }
 
   close() {
     this.stopTimer();
+    this.cancelSnap();
   }
 
   startTimer(cx) {
@@ -72,6 +86,40 @@ export default class AgentsEnhance extends View {
   stopTimer() {
     this.timer?.cancel();
     this.timer = null;
+  }
+
+  cancelSnap() {
+    this.snapTimer?.cancel();
+    this.snapTimer = null;
+  }
+
+  scheduleSnap(cx, delayMs = 150) {
+    if (!this.persist) return;
+    this.cancelSnap();
+    this.snapTimer = cx.timer.after(delayMs, cx => {
+      this.snapTimer = null;
+      if (this.dragging) return;
+      if (applySidebarSnap({ startedNarrow: this.wasRail, lastExpandedWidth: this.lastExpandedWidth })) {
+        cx.notify();
+      }
+    });
+  }
+
+  finishPointerDrag(cx) {
+    if (!this.dragging) return;
+    this.dragging = false;
+    const sidebar = findNode(layout(), SIDEBAR.id);
+    if (!sidebar || sidebar.hidden) return;
+    const width = sidebar.size?.px;
+    if (expanded(width)) {
+      this.lastExpandedWidth = width;
+      this.wasRail = false;
+      this.cancelSnap();
+      return;
+    }
+    if (typeof width === 'number' && Math.abs(width - railWidth()) > 1) {
+      this.scheduleSnap(cx, 16);
+    }
   }
 
   togglePin(agent, cx) {
@@ -122,7 +170,24 @@ export default class AgentsEnhance extends View {
     const root = layout();
     const sidebar = findNode(root, SIDEBAR.id);
     const width = sidebar?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
+    const hidden = Boolean(sidebar?.hidden);
     const narrow = !expanded(width);
+
+    if (this.persist && !hidden) {
+      const railPx = railWidth();
+      if (!narrow) {
+        if (!this.dragging) this.lastExpandedWidth = width;
+        this.wasRail = false;
+        this.cancelSnap();
+      } else if (Math.abs(width - railPx) <= 1) {
+        this.wasRail = true;
+        this.cancelSnap();
+      } else if (!this.dragging && (this.lastWidth !== width || !this.snapTimer)) {
+        this.scheduleSnap(cx, 150);
+      }
+    }
+    this.lastWidth = width;
+
     const grouped = shared('agents.sort') === 'grouped';
     const currentAgents = agents();
     const now = Date.now();
@@ -167,6 +232,15 @@ export default class AgentsEnhance extends View {
       model,
       { narrow, grouped, monoFont, hovered: this.hovered },
       {
+        onWindowMouseMove: (event, cx) => {
+          if (event.pressed_button === 'left') {
+            this.dragging = true;
+            this.cancelSnap();
+          } else {
+            this.finishPointerDrag(cx);
+          }
+        },
+        onWindowMouseUp: (_event, cx) => this.finishPointerDrag(cx),
         onOpenSort: () =>
           openOverlay({
             mod: 'agents',

@@ -39,7 +39,7 @@
 - **增强 Agents 面板（`mods/agents-enhance`）**
   - 独立 Mod，仅替换侧边栏 `agents` 区块；`spaces`、顶栏、底栏继续沿用 Herdr 原生 `sheet-side`，后续 Herdr 升级 Spaces/Worktree/Machines 时可自动同步。
   - 在每个主 Agent 与子 Agent（helper）行的图标后常驻紧凑、不截断的等宽 **Agent ID** 徽章（如 `t4`、`t1y`、`vps/t7`），并在 Tooltip（含窄轨模式）中附带 ID。
-  - 完整保留原生 `sheet-side` 全部行为且不增加冗余交互：支持按优先级 / 按 Space 分组排序（复用原生排序菜单）、置顶、子 Agent 树形折叠与阻塞强制展开、`Idle` 折叠态持久化、窄轨展开、`setAgentOrder` 快捷键导航，以及防远端时钟偏差的时长追踪。
+  - 完整保留原生 `sheet-side` 全部行为且不增加冗余交互：支持按优先级 / 按 Space 分组排序（复用原生排序菜单）、置顶、子 Agent 树形折叠与阻塞强制展开、`Idle` 折叠态持久化、窄轨展开（拖窄低于 `160px` 松手自动吸合到极窄宽度，补齐顶边距并区分活跃/空闲分组）、`setAgentOrder` 快捷键导航，以及防远端时钟偏差的时长追踪。
 
 ## 安装使用
 

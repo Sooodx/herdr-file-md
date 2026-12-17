@@ -39,7 +39,7 @@ A collection of read-only panel enhancement mods for [Herdr](https://herdr.dev):
 - **Enhanced Agents Panel (`mods/agents-enhance`)**
   - Independent drop-in replacement for only the sidebar `agents` block (`spaces`, `sidebar-top`, and `sidebar-footer` remain on Herdr's native `sheet-side` so upstream updates keep working automatically).
   - Displays a compact, non-truncating monospace **Agent ID** badge (e.g., `t4`, `t1y`, `vps/t7`) right after the icon on every main agent and sub-agent (helper) row, plus ID-prefixed tooltips (including in narrow rail mode).
-  - Preserves all native `sheet-side` behavior with no extra interactions: Priority / Grouped-by-space sorting (sharing Herdr's native sort menu), pinning, helper trees with blocked-helper auto-unfold, foldable sections with persisted `Idle` state, narrow rail expansion, `setAgentOrder` navigation, and remote clock-skew-safe age tracking.
+  - Preserves all native `sheet-side` behavior with no extra interactions: Priority / Grouped-by-space sorting (sharing Herdr's native sort menu), pinning, helper trees with blocked-helper auto-unfold, foldable sections with persisted `Idle` state, narrow rail expansion (auto-snapping straight to rail width when narrowed below `160px`, with top breathing room and an active/idle divider), `setAgentOrder` navigation, and remote clock-skew-safe age tracking.
 
 ## Installation
 
