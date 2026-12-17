@@ -2,7 +2,10 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A read-only enhanced **Files** panel mod for [Herdr](https://herdr.dev) that adds rich Markdown preview, offline inline Mermaid diagrams, standalone and Markdown-inline image preview (raster + SVG), a floating draggable/resizable **Lightbox** window, workspace-wide file filtering, and one-click terminal references.
+A collection of read-only panel enhancement mods for [Herdr](https://herdr.dev):
+
+- **`mods/file-enhance-md`** — Enhanced **Files** panel adding rich Markdown preview, offline inline Mermaid diagrams, standalone and Markdown-inline image preview (raster + SVG), a floating draggable/resizable **Lightbox** window, workspace-wide file filtering, and one-click terminal references.
+- **`mods/agents-enhance`** — Enhanced **Agents** sidebar panel that adds a compact, non-truncating monospace **Agent ID** badge (`t3`, `vps/t7`, etc.) to every main agent and sub-agent (helper) row while preserving all native `sheet-side` behavior.
 
 ![File Enhance MD](preview.png)
 
@@ -33,24 +36,31 @@ A read-only enhanced **Files** panel mod for [Herdr](https://herdr.dev) that add
   - Always-visible slim search input filters workspace paths with case-insensitive, space-separated multi-keyword matching (respecting `.gitignore`, up to 100 matches with Git status marks) across both local and remote SSH spaces; `Escape` clears and restores your exact tree expansion.
   - Automatically reloads open text files, changed diagrams, standalone images, sibling lists, and inline Markdown images when modified on disk, deferring refreshes while you hold an active selection.
 
+- **Enhanced Agents Panel (`mods/agents-enhance`)**
+  - Independent drop-in replacement for only the sidebar `agents` block (`spaces`, `sidebar-top`, and `sidebar-footer` remain on Herdr's native `sheet-side` so upstream updates keep working automatically).
+  - Displays a compact, non-truncating monospace **Agent ID** badge (e.g., `t4`, `t1y`, `vps/t7`) right after the icon on every main agent and sub-agent (helper) row, plus ID-prefixed tooltips (including in narrow rail mode).
+  - Preserves all native `sheet-side` behavior with no extra interactions: Priority / Grouped-by-space sorting (sharing Herdr's native sort menu), pinning, helper trees with blocked-helper auto-unfold, foldable sections with persisted `Idle` state, narrow rail expansion, `setAgentOrder` navigation, and remote clock-skew-safe age tracking.
+
 ## Installation
 
 Node.js and npm are **not** required to install or run the mod—the bundled renderer is prebuilt inside [`mods/file-enhance-md/`](mods/file-enhance-md/).
 
 ### Option 1: Install with an Agent in Herdr (Recommended)
 
-In Herdr, ask your coding agent to install this mod directly:
+In Herdr, ask your coding agent to install the mods directly:
 
-> Install the Herdr mod from `https://github.com/Sooodx/herdr-file-md` and replace the `files` panel in my layout with `file-enhance-md` (clone `main` first if I'm on the shipped layout, otherwise update my active custom layout in place, keeping `"id": "files"` and `"props": { "bare": true }`), then run `herdr-app check`.
+> Install the Herdr mods from `https://github.com/Sooodx/herdr-file-md`: replace the `files` block in my layout with `file-enhance-md` (keeping `"id": "files"` and `"props": { "bare": true }`), and optionally replace the `agents` block with `agents-enhance` (keeping `spaces`, `sidebar-top`, and `sidebar-footer` on `sheet-side`). Clone `main` first if I'm on the shipped layout, otherwise update my active custom layout in place, then run `herdr-app check` on each installed mod.
 
-The agent will follow `~/.config/herdr-app/AGENTS.md` to copy [`mods/file-enhance-md/`](mods/file-enhance-md/), wire up your layout without overwriting shipped files, and verify the mod.
+The agent will follow `~/.config/herdr-app/AGENTS.md` to install [`mods/file-enhance-md/`](mods/file-enhance-md/) and/or [`mods/agents-enhance/`](mods/agents-enhance/), wire up your layout without overwriting shipped files, and verify each mod.
 
 ### Option 2: Manual Installation
 
-1. **Install the mod** (copy or symlink into Herdr's `mods/` directory):
+1. **Install the mods** (copy or symlink into Herdr's `mods/` directory):
    ```sh
    git clone https://github.com/Sooodx/herdr-file-md.git
    ln -s "$PWD/herdr-file-md/mods/file-enhance-md" ~/.config/herdr-app/mods/file-enhance-md
+   # Optional: also install the enhanced Agents panel mod
+   ln -s "$PWD/herdr-file-md/mods/agents-enhance" ~/.config/herdr-app/mods/agents-enhance
    ```
 
 2. **Clone Herdr's shipped `main` layout** (Herdr overwrites shipped layouts on startup; skip this step if you already use a custom layout):
@@ -72,9 +82,25 @@ The agent will follow `~/.config/herdr-app/AGENTS.md` to copy [`mods/file-enhanc
    }
    ```
 
+   Optional: to enable the enhanced Agents panel with inline Agent IDs, also update the `agents` block in the same layout file (keeping `spaces`, `sidebar-top`, and `sidebar-footer` on Herdr's native `sheet-side`):
+   ```json
+   {
+     "id": "agents",
+     "type": "block",
+     "content": {
+       "mod": "agents-enhance"
+     },
+     "size": {
+       "weight": 1
+     },
+     "min": 90
+   }
+   ```
+
 4. **Verify**:
    ```sh
    herdr-app check ~/.config/herdr-app/mods/file-enhance-md
+   herdr-app check ~/.config/herdr-app/mods/agents-enhance
    ```
 
 > **CJK fonts**: Chinese/Japanese/Korean labels in Mermaid diagrams render using system-installed CJK fonts (such as `Noto Sans CJK SC`, `PingFang SC`, or `Microsoft YaHei`).
@@ -89,8 +115,9 @@ npm test
 npm ci
 npm run build:mermaid
 
-# Validate the mod inside Herdr's runtime
+# Validate the mods inside Herdr's runtime
 herdr-app check ~/.config/herdr-app/mods/file-enhance-md
+herdr-app check ~/.config/herdr-app/mods/agents-enhance
 ```
 
 See [RECIPE.md](RECIPE.md) for the full visual/behavioral specification formatted for `herdr.dev/mods`, and [`examples/workflow.md`](examples/workflow.md) for the sample Markdown document shown in the screenshot.

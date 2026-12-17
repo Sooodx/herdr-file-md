@@ -4,3 +4,5 @@ node_modules/
 coverage/
 mods/file-enhance-md/jsconfig.json
 mods/file-enhance-md/*.d.ts
+mods/agents-enhance/jsconfig.json
+mods/agents-enhance/*.d.ts

@@ -2,7 +2,10 @@
 
 [English](README.md) | 简体中文
 
-面向 [Herdr](https://herdr.dev) 的增强型只读 **Files** 面板插件（Mod），提供 Markdown 富文本预览、离线内联 Mermaid 图表、常规位图与 SVG 原色预览（含 Markdown 内联本地图片）、可拖动可缩放的无遮罩悬浮 **Lightbox** 窗口、全仓路径快速过滤，以及面向终端与 Coding Agent 的一键引用能力。
+面向 [Herdr](https://herdr.dev) 的面板增强插件（Mod）合集，包含两个可独立按需启用的 Mod：
+
+- **`mods/file-enhance-md`** — 增强型只读 **Files** 面板，提供 Markdown 富文本预览、离线内联 Mermaid 图表、常规位图与 SVG 原色预览（含 Markdown 内联本地图片）、可拖动可缩放的无遮罩悬浮 **Lightbox** 窗口、全仓路径快速过滤，以及面向终端与 Coding Agent 的一键引用能力。
+- **`mods/agents-enhance`** — 增强型 **Agents** 侧边栏面板，仅替换布局中的 `agents` 区块，在每个主 Agent 与子 Agent（helper）行的图标后常驻不截断的等宽 **Agent ID** 徽章（如 `t4`、`vps/t7`），并完整保留原生 `sheet-side` 的全部交互。
 
 ![File Enhance MD](preview.png)
 
@@ -33,6 +36,11 @@
   - 文件树顶部常驻精简搜索框，支持空格分隔多关键词、大小写不敏感的全仓路径匹配（尊重 `.gitignore`，展示前 100 条并保留 Git 状态标记），同时兼容本地与远程 SSH Space；按 `Escape` 清空并恢复原目录树展开状态。
   - 当外部工具或 Agent 修改当前打开的磁盘文本、图表或图片文件时自动热刷新预览与同目录列表；若用户正持有活跃选区，则等待选区释放后再刷新。
 
+- **增强 Agents 面板（`mods/agents-enhance`）**
+  - 独立 Mod，仅替换侧边栏 `agents` 区块；`spaces`、顶栏、底栏继续沿用 Herdr 原生 `sheet-side`，后续 Herdr 升级 Spaces/Worktree/Machines 时可自动同步。
+  - 在每个主 Agent 与子 Agent（helper）行的图标后常驻紧凑、不截断的等宽 **Agent ID** 徽章（如 `t4`、`t1y`、`vps/t7`），并在 Tooltip（含窄轨模式）中附带 ID。
+  - 完整保留原生 `sheet-side` 全部行为且不增加冗余交互：支持按优先级 / 按 Space 分组排序（复用原生排序菜单）、置顶、子 Agent 树形折叠与阻塞强制展开、`Idle` 折叠态持久化、窄轨展开、`setAgentOrder` 快捷键导航，以及防远端时钟偏差的时长追踪。
+
 ## 安装使用
 
 安装和运行本插件**不需要** Node.js 或 npm，内置 Mermaid 渲染器已预构建在 [`mods/file-enhance-md/`](mods/file-enhance-md/) 目录中。
@@ -41,9 +49,9 @@
 
 直接在 Herdr 里对你的 Agent 发送下面这句话即可：
 
-> 帮我安装 `https://github.com/Sooodx/herdr-file-md` 这个 Herdr mod，把当前布局里的 `files` 面板替换为 `file-enhance-md`（如果我正在用官方 `main` 布局就先克隆一份，如果已在用自定义布局则原地修改，保留 `"id": "files"` 和 `"props": { "bare": true }`），最后运行 `herdr-app check` 校验。
+> 帮我安装 `https://github.com/Sooodx/herdr-file-md` 里的 Herdr mod：把当前布局里的 `files` 区块替换为 `file-enhance-md`（保留 `"id": "files"` 和 `"props": { "bare": true }`），并可选将 `agents` 区块替换为 `agents-enhance`（`spaces`、顶栏和底栏继续保留原生 `sheet-side`）；如果我正在用官方 `main` 布局就先克隆一份，否则原地修改当前自定义布局，最后对每个已安装 mod 运行 `herdr-app check` 校验。
 
-Agent 会按照 `~/.config/herdr-app/AGENTS.md` 自动安装 [`mods/file-enhance-md/`](mods/file-enhance-md/)、更新布局（不会破坏官方只读文件）并完成校验。
+Agent 会按照 `~/.config/herdr-app/AGENTS.md` 自动安装 [`mods/file-enhance-md/`](mods/file-enhance-md/) 与/或 [`mods/agents-enhance/`](mods/agents-enhance/)、更新布局（不会破坏官方只读文件）并完成校验。
 
 ### 方式二：手动安装
 
@@ -51,6 +59,8 @@ Agent 会按照 `~/.config/herdr-app/AGENTS.md` 自动安装 [`mods/file-enhance
    ```sh
    git clone https://github.com/Sooodx/herdr-file-md.git
    ln -s "$PWD/herdr-file-md/mods/file-enhance-md" ~/.config/herdr-app/mods/file-enhance-md
+   # 可选：同时安装增强 Agents 面板 Mod
+   ln -s "$PWD/herdr-file-md/mods/agents-enhance" ~/.config/herdr-app/mods/agents-enhance
    ```
 
 2. **克隆 Herdr 官方 `main` 布局**（Herdr 每次启动都会覆盖官方自带布局；若你已在用自定义布局可跳过此步）：
@@ -72,9 +82,25 @@ Agent 会按照 `~/.config/herdr-app/AGENTS.md` 自动安装 [`mods/file-enhance
    }
    ```
 
+   可选：若同时启用带 Agent ID 徽章的增强 Agents 面板，在同一布局文件中将 `agents` 区块指向 `agents-enhance`（`spaces`、顶栏、底栏继续保持原生 `sheet-side`）：
+   ```json
+   {
+     "id": "agents",
+     "type": "block",
+     "content": {
+       "mod": "agents-enhance"
+     },
+     "size": {
+       "weight": 1
+     },
+     "min": 90
+   }
+   ```
+
 4. **检查校验**：
    ```sh
    herdr-app check ~/.config/herdr-app/mods/file-enhance-md
+   herdr-app check ~/.config/herdr-app/mods/agents-enhance
    ```
 
 > **中文字体提示**：Mermaid 图表中的中日韩（CJK）文字依赖系统已安装的 CJK 字体（如 `Noto Sans CJK SC`、`PingFang SC` 或 `Microsoft YaHei`）。
@@ -91,6 +117,7 @@ npm run build:mermaid
 
 # 在 Herdr 宿主环境中校验 Mod
 herdr-app check ~/.config/herdr-app/mods/file-enhance-md
+herdr-app check ~/.config/herdr-app/mods/agents-enhance
 ```
 
 完整面向 `herdr.dev/mods` 的结构与行为说明见 [RECIPE.md](RECIPE.md)，截图所使用的示例 Markdown 文档见 [`examples/workflow.md`](examples/workflow.md)。

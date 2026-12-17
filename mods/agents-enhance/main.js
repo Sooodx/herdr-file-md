@@ -1,0 +1,205 @@
+import { View } from 'gpui-kit';
+import {
+  agents,
+  checking,
+  focused,
+  hc,
+  layout,
+  layoutOptions,
+  openOverlay,
+  panes,
+  run,
+  setAgentOrder,
+  settings,
+  shared,
+  spaces,
+  terminals,
+  theme,
+  window,
+} from 'herdr';
+import { buildAgentModel, pruneHelperChoices, trackAgentChanges } from './core/agents.js';
+import { DEFAULT_SIDEBAR_WIDTH, SIDEBAR, expandSidebar, expanded, findNode } from './sidebar.js';
+import { renderAgentsPanel } from './ui.js';
+
+const STORAGE_KEYS = {
+  changed: 'agents.changed',
+  helpersFolded: 'helpers.folded',
+  idleOpen: 'idle.open',
+};
+
+function readJsonObject(key) {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) ?? '{}');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveHelperChoices(choices) {
+  localStorage.setItem(STORAGE_KEYS.helpersFolded, JSON.stringify(choices));
+}
+
+export default class AgentsEnhance extends View {
+  init(_props, cx) {
+    this.persist = !checking();
+    this.idleOpen = localStorage.getItem(STORAGE_KEYS.idleOpen) === 'true';
+    this.folded = new Set();
+    this.hovered = null;
+    this.pendingPins = new Map();
+    this.writingPins = new Set();
+    this.changed = readJsonObject(STORAGE_KEYS.changed);
+    this.timer = null;
+
+    if (this.persist && window()?.visible !== false) this.startTimer(cx);
+  }
+
+  close() {
+    this.stopTimer();
+  }
+
+  startTimer(cx) {
+    if (this.timer && !this.timer.is_done()) return;
+    this.timer = cx.timer.every(30000, cx => {
+      if (window()?.visible === false) {
+        this.stopTimer();
+        return;
+      }
+      if (agents().length) cx.notify();
+    });
+  }
+
+  stopTimer() {
+    this.timer?.cancel();
+    this.timer = null;
+  }
+
+  togglePin(agent, cx) {
+    const request = this.pendingPins.get(agent.address);
+    this.writePin(agent.address, !(request?.visible ? request.pinned : agent.pinned), cx);
+  }
+
+  writePin(address, pinned, cx) {
+    const request = { pinned, accepted: false, visible: true };
+    this.pendingPins.set(address, request);
+    this.hovered = null;
+    cx.notify();
+    cx.timer.after(4000, cx => {
+      if (this.pendingPins.get(address) !== request) return;
+      request.visible = false;
+      if (request.accepted) this.pendingPins.delete(address);
+      cx.notify();
+    });
+
+    if (this.writingPins.has(address)) return;
+    this.writingPins.add(address);
+    cx.spawn(async cx => {
+      try {
+        for (let next = this.pendingPins.get(address); next; next = this.pendingPins.get(address)) {
+          let accepted = false;
+          try {
+            const result = await hc(['label', address, `herdr.pinned=${next.pinned ? '1' : ''}`]);
+            accepted = result.code === 0;
+          } catch {}
+          if (this.pendingPins.get(address) !== next) continue;
+          if (accepted && next.visible) next.accepted = true;
+          else this.pendingPins.delete(address);
+          cx.notify();
+          break;
+        }
+      } finally {
+        this.writingPins.delete(address);
+      }
+    });
+  }
+
+  render(cx) {
+    if (this.persist && window()?.visible !== false && (!this.timer || this.timer.is_done())) {
+      this.startTimer(cx);
+    }
+
+    const t = theme();
+    const root = layout();
+    const sidebar = findNode(root, SIDEBAR.id);
+    const width = sidebar?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
+    const narrow = !expanded(width);
+    const grouped = shared('agents.sort') === 'grouped';
+    const currentAgents = agents();
+    const now = Date.now();
+
+    const tracked = trackAgentChanges(this.changed, currentAgents, now);
+    this.changed = tracked.changed;
+    let helperChoices = readJsonObject(STORAGE_KEYS.helpersFolded);
+    if (tracked.dirty && this.persist) {
+      localStorage.setItem(STORAGE_KEYS.changed, JSON.stringify(this.changed));
+      const cleaned = pruneHelperChoices(helperChoices, currentAgents, this.changed);
+      if (cleaned.pruned) {
+        helperChoices = cleaned.choices;
+        saveHelperChoices(helperChoices);
+      }
+    }
+
+    const model = buildAgentModel({
+      agents: currentAgents,
+      terminals: terminals(),
+      panes: panes(),
+      spaces: spaces(),
+      focused: focused(),
+      groupedBySpace: grouped,
+      changed: this.changed,
+      pendingPins: this.pendingPins,
+      foldedSections: this.folded,
+      idleOpen: this.idleOpen,
+      helperChoices,
+      defaultHelpersFolded: layoutOptions().helpers === 'folded',
+      rail: narrow,
+      now,
+    });
+
+    for (const address of model.settledPins) this.pendingPins.delete(address);
+    setAgentOrder(model.orderedAddresses);
+
+    const cfg = settings();
+    const monoFont = cfg.font_family || cfg.font || 'JetBrains Mono';
+
+    return renderAgentsPanel(
+      t,
+      model,
+      { narrow, grouped, monoFont, hovered: this.hovered },
+      {
+        onOpenSort: () =>
+          openOverlay({
+            mod: 'agents',
+            kind: 'popup',
+            width: 200,
+            height: 140,
+            props: { sortMenu: true },
+          }),
+        onToggleSection: (section, cx) => {
+          if (section.idle) {
+            this.idleOpen = !section.open;
+            if (this.persist) localStorage.setItem(STORAGE_KEYS.idleOpen, String(this.idleOpen));
+          } else if (section.open) {
+            this.folded.add(section.id);
+          } else {
+            this.folded.delete(section.id);
+          }
+          cx.notify();
+        },
+        onHover: (id, over, cx) => {
+          if (over) this.hovered = id;
+          else if (this.hovered === id) this.hovered = null;
+          cx.notify();
+        },
+        onFocus: agent => run('pane.focus', { pane: agent.pane }),
+        onToggleHelpers: (id, folded, cx) => {
+          if (this.persist) saveHelperChoices({ ...readJsonObject(STORAGE_KEYS.helpersFolded), [id]: folded });
+          cx.notify();
+        },
+        onTogglePin: (agent, cx) => this.togglePin(agent, cx),
+        onOpenHelper: helper => run(helper.hasPane ? 'pane.focus' : 'terminal.peek', { terminal: helper.id }),
+        onExpandSidebar: expandSidebar,
+      },
+    );
+  }
+}
