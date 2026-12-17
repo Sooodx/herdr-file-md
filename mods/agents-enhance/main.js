@@ -2,14 +2,17 @@ import { View } from 'gpui-kit';
 import {
   agents,
   checking,
+  closeOverlay,
   focused,
   hc,
   layout,
   layoutOptions,
   openOverlay,
   panes,
+  props,
   run,
   setAgentOrder,
+  setShared,
   settings,
   shared,
   spaces,
@@ -17,7 +20,13 @@ import {
   theme,
   window,
 } from 'herdr';
-import { buildAgentModel, pruneHelperChoices, trackAgentChanges } from './core/agents.js';
+import {
+  buildAgentModel,
+  buildSpaceFilterOptions,
+  pruneHelperChoices,
+  toggleSpaceFilter,
+  trackAgentChanges,
+} from './core/agents.js';
 import {
   DEFAULT_SIDEBAR_WIDTH,
   SIDEBAR,
@@ -29,7 +38,9 @@ import {
   spacesPanelState,
   toggleSpacesPanel,
 } from './sidebar.js';
-import { renderAgentsPanel } from './ui.js';
+import { renderAgentsPanel, renderSpaceFilterMenu } from './ui.js';
+
+const SPACE_FILTER_KEY = 'agents.spaceFilter';
 
 const STORAGE_KEYS = {
   changed: 'agents.changed',
@@ -52,6 +63,13 @@ function saveHelperChoices(choices) {
 
 export default class AgentsEnhance extends View {
   init(_props, cx) {
+    this.isFilterMenu = Boolean(props()?.filterMenu);
+    if (this.isFilterMenu) {
+      this.focus = cx.focus_handle();
+      this.focus.focus();
+      return;
+    }
+
     this.persist = !checking();
     this.idleOpen = localStorage.getItem(STORAGE_KEYS.idleOpen) === 'true';
     this.folded = new Set();
@@ -164,11 +182,31 @@ export default class AgentsEnhance extends View {
   }
 
   render(cx) {
+    const t = theme();
+    if (this.isFilterMenu) {
+      const filterState = buildSpaceFilterOptions({
+        spaces: spaces(),
+        agents: agents(),
+        spaceColors: shared('space.colors') ?? {},
+        spaceFilter: shared(SPACE_FILTER_KEY),
+      });
+      return renderSpaceFilterMenu(
+        t,
+        filterState,
+        {
+          onToggle: spaceId => setShared(SPACE_FILTER_KEY, toggleSpaceFilter(filterState.selectedIds, spaceId)),
+          onSelectOnly: spaceId => setShared(SPACE_FILTER_KEY, [spaceId]),
+          onClear: () => setShared(SPACE_FILTER_KEY, []),
+          onClose: () => closeOverlay(props().overlay),
+        },
+        this.focus,
+      );
+    }
+
     if (this.persist && window()?.visible !== false && (!this.timer || this.timer.is_done())) {
       this.startTimer(cx);
     }
 
-    const t = theme();
     const root = layout();
     const sidebar = findNode(root, SIDEBAR.id);
     const width = sidebar?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
@@ -193,7 +231,14 @@ export default class AgentsEnhance extends View {
     const grouped = shared('agents.sort') === 'grouped';
     const spaceColors = shared('space.colors') ?? {};
     const spacesPanel = spacesPanelState(root);
+    const currentSpaces = spaces();
     const currentAgents = agents();
+    const filterState = buildSpaceFilterOptions({
+      spaces: currentSpaces,
+      agents: currentAgents,
+      spaceColors,
+      spaceFilter: shared(SPACE_FILTER_KEY),
+    });
     const now = Date.now();
 
     const tracked = trackAgentChanges(this.changed, currentAgents, now);
@@ -212,8 +257,9 @@ export default class AgentsEnhance extends View {
       agents: currentAgents,
       terminals: terminals(),
       panes: panes(),
-      spaces: spaces(),
+      spaces: currentSpaces,
       spaceColors,
+      spaceFilter: filterState.selectedIds,
       focused: focused(),
       groupedBySpace: grouped,
       changed: this.changed,
@@ -235,7 +281,7 @@ export default class AgentsEnhance extends View {
     return renderAgentsPanel(
       t,
       model,
-      { narrow, grouped, monoFont, hovered: this.hovered, spacesPanel },
+      { narrow, grouped, monoFont, hovered: this.hovered, spacesPanel, filterState },
       {
         onWindowMouseMove: (event, cx) => {
           if (event.pressed_button === 'left') {
@@ -246,6 +292,17 @@ export default class AgentsEnhance extends View {
           }
         },
         onWindowMouseUp: (_event, cx) => this.finishPointerDrag(cx),
+        onOpenFilter: () => {
+          const height = Math.min(340, Math.max(96, 48 + Math.max(1, filterState.options.length) * 30));
+          openOverlay({
+            mod: 'agents-enhance',
+            kind: 'popup',
+            width: 256,
+            height,
+            props: { filterMenu: true },
+          });
+        },
+        onClearFilter: () => setShared(SPACE_FILTER_KEY, []),
         onToggleSpaces: toggleSpacesPanel,
         onOpenSort: () =>
           openOverlay({
@@ -277,6 +334,12 @@ export default class AgentsEnhance extends View {
           cx.notify();
         },
         onTogglePin: (agent, cx) => this.togglePin(agent, cx),
+        onRename: (pane, cx) => {
+          if (!pane) return;
+          this.hovered = null;
+          cx.notify();
+          run('pane.rename', { pane });
+        },
         onOpenHelper: helper => run(helper.hasPane ? 'pane.focus' : 'terminal.peek', { terminal: helper.id }),
         onExpandSidebar: expandSidebar,
       },

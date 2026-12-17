@@ -18,6 +18,12 @@ export function mostUrgent(statuses) {
   return best;
 }
 
+function normalizePaneName(name) {
+  if (typeof name !== 'string') return null;
+  const trimmed = name.trim();
+  return trimmed || null;
+}
+
 // Drops what an agent puts before its title: a status glyph or spinner and the separator
 // after it ("✦  Working", "⠋ - Thinking"), and Codex's blinking "[ ! ] " / "[ . ] " mark.
 export function cleanTitle(text) {
@@ -116,8 +122,12 @@ export function pruneHelperChoices(choices, list, changed) {
   return { choices: pruned ? next : choices, pruned };
 }
 
-export function buildHelperTrees(list, allTerminals, shownAddress = null) {
-  const listed = new Map(list.map(agent => [agent.address, agent.status]));
+export function buildHelperTrees(list, allTerminals, shownAddress = null, allPanes = [], metadataAgents = list) {
+  const listed = new Map(metadataAgents.map(agent => [agent.address, agent]));
+  const panesByTerminal = new Map();
+  for (const pane of allPanes) {
+    if (pane?.terminal && pane.pane) panesByTerminal.set(pane.terminal, pane);
+  }
   const families = new Map();
   for (const terminal of allTerminals) {
     if (!terminal.parent || terminal.state !== 'live') continue;
@@ -131,18 +141,23 @@ export function buildHelperTrees(list, allTerminals, shownAddress = null) {
       const nextVisited = new Set(visited);
       nextVisited.add(terminal.address);
       const last = index === members.length - 1;
-      const status = listed.get(terminal.address) ?? (
+      const listedAgent = listed.get(terminal.address);
+      const matchedPane = panesByTerminal.get(terminal.address);
+      const pane = listedAgent?.pane ?? matchedPane?.pane ?? null;
+      const customName = normalizePaneName(listedAgent?.pane_name ?? matchedPane?.name);
+      const status = listedAgent?.status ?? (
         terminal.status === 'error' ? 'blocked' : terminal.status === 'done' ? 'idle' : terminal.status
       );
-      const rawLabel = terminal.name || terminal.template || terminal.program?.name || '';
-      const label = rawLabel && rawLabel !== terminal.address ? rawLabel : '';
+      const rawLabel = customName || terminal.name || terminal.template || terminal.program?.name || '';
+      const label = customName || (rawLabel && rawLabel !== terminal.address ? rawLabel : '');
       return [
         {
           terminal,
           id: terminal.address,
+          pane,
           label,
           status,
-          hasPane: listed.has(terminal.address),
+          hasPane: Boolean(pane) || listed.has(terminal.address),
           shown: terminal.address === shownAddress,
           lines: [...lead, last ? '└' : '├'],
           tooltip: [terminal.address, label].filter(Boolean).join(' · '),
@@ -196,12 +211,88 @@ export function resolveSidebarSnap({
   return { action: 'rail', px: railPx };
 }
 
+export function resolveSpaceFilter(rawFilter, spaces = [], agents = []) {
+  if (!Array.isArray(rawFilter) || rawFilter.length === 0) {
+    return { ids: [], set: new Set(), active: false };
+  }
+  const valid = new Set();
+  for (const space of spaces) {
+    if (typeof space?.id === 'string' && space.id) valid.add(space.id);
+  }
+  for (const agent of agents) {
+    if (typeof agent?.space === 'string' && agent.space) valid.add(agent.space);
+  }
+  const seen = new Set();
+  const ids = [];
+  for (const id of rawFilter) {
+    if (typeof id !== 'string' || !id || seen.has(id)) continue;
+    if (valid.size > 0 && !valid.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return { ids, set: seen, active: ids.length > 0 };
+}
+
+export function toggleSpaceFilter(currentIds, spaceId) {
+  if (typeof spaceId !== 'string' || !spaceId) return Array.isArray(currentIds) ? [...currentIds] : [];
+  const next = Array.isArray(currentIds) ? currentIds.filter(id => typeof id === 'string' && id) : [];
+  return next.includes(spaceId) ? next.filter(id => id !== spaceId) : [...next, spaceId];
+}
+
+export function buildSpaceFilterOptions({ spaces = [], agents = [], spaceColors = {}, spaceFilter = [] } = {}) {
+  const filter = resolveSpaceFilter(spaceFilter, spaces, agents);
+  const counts = new Map();
+  for (const agent of agents) {
+    if (!agent?.space) continue;
+    counts.set(agent.space, (counts.get(agent.space) ?? 0) + 1);
+  }
+
+  const options = [];
+  const seen = new Set();
+  let activeSpaceId = null;
+  for (const space of spaces) {
+    if (!space?.id || seen.has(space.id)) continue;
+    seen.add(space.id);
+    if (space.active) activeSpaceId = space.id;
+    options.push({
+      id: space.id,
+      name: space.name || space.id,
+      count: counts.get(space.id) ?? 0,
+      active: Boolean(space.active),
+      selected: filter.set.has(space.id),
+      colorToken: spaceColors[space.id] ?? DEFAULT_SPACE_COLOR,
+    });
+  }
+  for (const agent of agents) {
+    if (!agent?.space || seen.has(agent.space)) continue;
+    seen.add(agent.space);
+    options.push({
+      id: agent.space,
+      name: agent.space_name || agent.space,
+      count: counts.get(agent.space) ?? 0,
+      active: false,
+      selected: filter.set.has(agent.space),
+      colorToken: spaceColors[agent.space] ?? DEFAULT_SPACE_COLOR,
+    });
+  }
+
+  const selectedNames = options.filter(option => option.selected).map(option => option.name);
+  return {
+    filterActive: filter.active,
+    selectedIds: filter.ids,
+    selectedNames,
+    activeSpaceId,
+    options,
+  };
+}
+
 export function buildAgentModel({
   agents = [],
   terminals = [],
   panes = [],
   spaces = [],
   spaceColors = {},
+  spaceFilter = [],
   focused = null,
   groupedBySpace = false,
   changed = {},
@@ -213,9 +304,11 @@ export function buildAgentModel({
   rail = false,
   now = Date.now(),
 } = {}) {
-  const { list, settled } = applyPendingPins(agents, pendingPins);
+  const { list: allList, settled } = applyPendingPins(agents, pendingPins);
+  const filter = resolveSpaceFilter(spaceFilter, spaces, allList);
+  const list = filter.active ? allList.filter(agent => filter.set.has(agent.space)) : allList;
   const shownAddress = focused?.agent ?? null;
-  const { helpers, nested } = buildHelperTrees(list, terminals, shownAddress);
+  const { helpers, nested } = buildHelperTrees(list, terminals, shownAddress, panes, allList);
 
   const effectiveStatus = agent => mostUrgent([
     agent.status,
@@ -239,7 +332,8 @@ export function buildAgentModel({
   const rest = top.filter(item => !item.agent.pinned);
   const ordered = [...pinned, ...rest];
   const orderedAddresses = ordered.map(({ agent }) => agent.address);
-  const totalCount = list.length;
+  const totalCount = allList.length;
+  const visibleCount = list.length;
   const blockedCount = groupedBySpace ? list.filter(agent => agent.status === 'blocked').length : 0;
 
   if (rail) {
@@ -247,15 +341,21 @@ export function buildAgentModel({
       settledPins: settled,
       orderedAddresses,
       totalCount,
+      visibleCount,
+      filterActive: filter.active,
+      selectedSpaceIds: filter.ids,
       blockedCount,
       byPriority,
-      railItems: ordered.map(({ agent, state }, index) => ({
-        agent,
-        id: agent.address,
-        index,
-        idle: !agent.pinned && (state ?? 'idle') === 'idle',
-        tooltip: [agent.address, agent.space_name, agent.tab_name].filter(Boolean).join(' · '),
-      })),
+      railItems: ordered.map(({ agent, state }, index) => {
+        const customName = normalizePaneName(agent.pane_name);
+        return {
+          agent,
+          id: agent.address,
+          index,
+          idle: !agent.pinned && (state ?? 'idle') === 'idle',
+          tooltip: [agent.address, agent.space_name, customName ?? agent.tab_name].filter(Boolean).join(' · '),
+        };
+      }),
       sections: [],
     };
   }
@@ -289,30 +389,33 @@ export function buildAgentModel({
           const helpersForced = kids.some(kid => kid.status === 'blocked');
           const helpersFolded = (helperChoices[agent.address] ?? defaultHelpersFolded) && !helpersForced;
           const helpersTopStatus = mostUrgent(kids.map(kid => kid.status));
+          const customName = normalizePaneName(agent.pane_name);
           const showSpaceTitle = byPriority || agent.pinned;
           const title = showSpaceTitle
             ? agent.space_name || entry.label
-            : entry.detail ?? (/^\d+$/.test(entry.label) ? agent.program?.name || entry.label : entry.label);
+            : customName ?? entry.detail ?? (/^\d+$/.test(entry.label) ? agent.program?.name || entry.label : entry.label);
           const programName = agent.program?.name || null;
+          const effectiveDetail = customName ?? entry.detail;
           const subtitle = showSpaceTitle
-            ? (entry.detail && entry.detail !== title
-                ? entry.detail
-                : programName && programName !== title
-                  ? programName
-                  : null)
+            ? (customName
+                ?? (entry.detail && entry.detail !== title
+                  ? entry.detail
+                  : programName && programName !== title
+                    ? programName
+                    : null))
             : null;
           const changedAt = changed[agent.address]?.at ?? clampTimestamp(agent.since, now) ?? now;
           return {
             agent,
             id: agent.address,
             title,
-            detail: entry.detail,
+            detail: effectiveDetail,
             subtitle,
             spaceColorToken: spaceColors[agent.space] ?? DEFAULT_SPACE_COLOR,
             showSpaceTitle,
             idle: agent.status === 'idle' && !agent.focused,
             duration: formatAge(now - changedAt),
-            tooltip: [agent.address, agent.space_name, entry.detail].filter(Boolean).join(' · '),
+            tooltip: [agent.address, agent.space_name, effectiveDetail].filter(Boolean).join(' · '),
             helpers: kids,
             helpersFolded,
             helpersForced,
@@ -338,6 +441,9 @@ export function buildAgentModel({
     settledPins: settled,
     orderedAddresses,
     totalCount,
+    visibleCount,
+    filterActive: filter.active,
+    selectedSpaceIds: filter.ids,
     blockedCount,
     byPriority,
     railItems: [],

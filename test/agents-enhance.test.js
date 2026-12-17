@@ -5,6 +5,7 @@ import {
   DEFAULT_SPACE_COLOR,
   buildAgentModel,
   buildHelperTrees,
+  buildSpaceFilterOptions,
   cleanTitle,
   formatAge,
   labelsFor,
@@ -12,6 +13,8 @@ import {
   pruneHelperChoices,
   resolveSidebarSnap,
   resolveSpaceColor,
+  resolveSpaceFilter,
+  toggleSpaceFilter,
   trackAgentChanges,
 } from '../mods/agents-enhance/core/agents.js';
 
@@ -408,4 +411,230 @@ test('buildAgentModel marks active vs idle railItems for rail divider placement'
       ['t3', true],
     ],
   );
+});
+
+test('buildAgentModel prefers pane_name in priority subtitle, grouped title/detail, and tooltips', () => {
+  const now = 7_000_000;
+  const renamed = makeAgent({
+    address: 't1',
+    space: 'sp1',
+    space_name: 'herdr-file-md',
+    tab: 'tab1',
+    tab_name: '1',
+    title: 'Auto terminal title',
+    pane_name: '  Fix auth bug  ',
+    status: 'working',
+  });
+  const pinnedRenamed = makeAgent({
+    address: 't2',
+    pane: 'p2',
+    space: 'sp1',
+    space_name: 'herdr-file-md',
+    tab: 'tab2',
+    tab_name: 'tests',
+    title: 'Run suite',
+    pane_name: 'Release check',
+    pinned: true,
+    status: 'working',
+  });
+  const blankPaneName = makeAgent({
+    address: 't3',
+    pane: 'p3',
+    space: 'sp1',
+    space_name: 'herdr-file-md',
+    tab: 'tab3',
+    tab_name: '1',
+    title: 'Claude Code',
+    pane_name: '   ',
+    status: 'working',
+  });
+  const spaces = [
+    makeSpace('sp1', 'herdr-file-md', [
+      { id: 'tab1', name: '1', named: false },
+      { id: 'tab2', name: 'tests', named: true },
+      { id: 'tab3', name: '3', named: false },
+    ]),
+  ];
+  const panes = [
+    { pane: 'p1', terminal: 't1', tab: 'tab1', title: 'Auto terminal title', program: renamed.program, focused: false },
+    { pane: 'p2', terminal: 't2', tab: 'tab2', title: 'Run suite', program: pinnedRenamed.program, focused: false },
+    { pane: 'p3', terminal: 't3', tab: 'tab3', title: 'Claude Code', program: blankPaneName.program, focused: false },
+  ];
+
+  const priority = buildAgentModel({
+    agents: [renamed, pinnedRenamed, blankPaneName],
+    panes,
+    spaces,
+    groupedBySpace: false,
+    now,
+  });
+  const priorityItems = new Map(priority.sections.flatMap(s => s.items).map(item => [item.id, item]));
+  assert.equal(priorityItems.get('t1').subtitle, 'Fix auth bug');
+  assert.equal(priorityItems.get('t1').tooltip, 't1 · herdr-file-md · Fix auth bug');
+  assert.equal(priorityItems.get('t2').subtitle, 'Release check');
+  assert.equal(priorityItems.get('t3').subtitle, 'Claude Code');
+
+  const grouped = buildAgentModel({
+    agents: [renamed, pinnedRenamed, blankPaneName],
+    panes,
+    spaces,
+    groupedBySpace: true,
+    now,
+  });
+  const groupedItems = new Map(grouped.sections.flatMap(s => s.items).map(item => [item.id, item]));
+  assert.equal(groupedItems.get('t1').title, 'Fix auth bug');
+  assert.equal(groupedItems.get('t1').tooltip, 't1 · herdr-file-md · Fix auth bug');
+  assert.equal(groupedItems.get('t2').title, 'herdr-file-md');
+  assert.equal(groupedItems.get('t2').detail, 'Release check');
+  assert.equal(groupedItems.get('t3').title, 'Claude Code');
+
+  const rail = buildAgentModel({
+    agents: [renamed, blankPaneName],
+    panes,
+    spaces,
+    rail: true,
+    now,
+  });
+  assert.deepEqual(rail.railItems.map(r => r.tooltip), [
+    't1 · herdr-file-md · Fix auth bug',
+    't3 · herdr-file-md · 1',
+  ]);
+});
+
+test('buildHelperTrees exposes helper pane IDs and prefers pane_name for helper labels', () => {
+  const parent = makeAgent({ address: 't1', pane: 'p1', status: 'working' });
+  const listedHelper = makeAgent({ address: 't2', pane: 'p2', pane_name: '  UI polish  ', status: 'working' });
+  const terminals = [
+    { address: 't2', parent: 't1', state: 'live', status: 'working', name: 'old-name' },
+    { address: 't3', parent: 't1', state: 'live', status: 'idle', name: 'pane-only-helper' },
+    { address: 't4', parent: 't1', state: 'live', status: 'idle', name: 'bg-helper' },
+  ];
+  const panes = [
+    { pane: 'p3', terminal: 't3', tab: 'tab1', title: 'bash', name: 'Custom shell' },
+  ];
+
+  const { helpers } = buildHelperTrees([parent, listedHelper], terminals, null, panes);
+  const kids = helpers.get('t1');
+  assert.deepEqual(
+    kids.map(k => ({ id: k.id, pane: k.pane, hasPane: k.hasPane, label: k.label, tooltip: k.tooltip })),
+    [
+      { id: 't2', pane: 'p2', hasPane: true, label: 'UI polish', tooltip: 't2 · UI polish' },
+      { id: 't3', pane: 'p3', hasPane: true, label: 'Custom shell', tooltip: 't3 · Custom shell' },
+      { id: 't4', pane: null, hasPane: false, label: 'bg-helper', tooltip: 't4 · bg-helper' },
+    ],
+  );
+});
+
+test('resolveSpaceFilter, toggleSpaceFilter, and buildSpaceFilterOptions handle multi-select and closed spaces', () => {
+  const spaces = [
+    { ...makeSpace('sp1', 'herdr-file-md'), active: true },
+    { ...makeSpace('sp2', 'grid-fs'), active: false },
+    { ...makeSpace('sp3', 'empty-space'), active: false },
+  ];
+  const agents = [
+    makeAgent({ address: 't1', space: 'sp1', space_name: 'herdr-file-md' }),
+    makeAgent({ address: 't2', pane: 'p2', space: 'sp2', space_name: 'grid-fs' }),
+    makeAgent({ address: 't3', pane: 'p3', space: 'sp2', space_name: 'grid-fs' }),
+  ];
+
+  // Prunes closed spaces and falls back to unfiltered when nothing valid remains.
+  assert.deepEqual(resolveSpaceFilter(['closed-sp'], spaces, agents), {
+    ids: [],
+    set: new Set(),
+    active: false,
+  });
+  assert.deepEqual(resolveSpaceFilter(['sp2', 'closed-sp', 'sp2'], spaces, agents).ids, ['sp2']);
+
+  // Multi-select toggling adds/removes cleanly.
+  assert.deepEqual(toggleSpaceFilter([], 'sp1'), ['sp1']);
+  assert.deepEqual(toggleSpaceFilter(['sp1'], 'sp2'), ['sp1', 'sp2']);
+  assert.deepEqual(toggleSpaceFilter(['sp1', 'sp2'], 'sp1'), ['sp2']);
+  assert.deepEqual(toggleSpaceFilter(['sp2'], 'sp2'), []);
+
+  const state = buildSpaceFilterOptions({
+    spaces,
+    agents,
+    spaceColors: { sp1: 'ansi3', sp2: 'ansi4' },
+    spaceFilter: ['sp2', 'sp3', 'closed-sp'],
+  });
+  assert.equal(state.filterActive, true);
+  assert.deepEqual(state.selectedIds, ['sp2', 'sp3']);
+  assert.deepEqual(state.selectedNames, ['grid-fs', 'empty-space']);
+  assert.equal(state.activeSpaceId, 'sp1');
+  assert.deepEqual(
+    state.options.map(o => ({ id: o.id, count: o.count, selected: o.selected, colorToken: o.colorToken })),
+    [
+      { id: 'sp1', count: 1, selected: false, colorToken: 'ansi3' },
+      { id: 'sp2', count: 2, selected: true, colorToken: 'ansi4' },
+      { id: 'sp3', count: 0, selected: true, colorToken: DEFAULT_SPACE_COLOR },
+    ],
+  );
+});
+
+test('buildAgentModel strictly filters agents, rail, order, and handles cross-space helpers', () => {
+  const now = 8_000_000;
+  const spaces = [
+    makeSpace('sp1', 'alpha'),
+    makeSpace('sp2', 'beta'),
+    makeSpace('sp3', 'empty'),
+  ];
+  const a1 = makeAgent({ address: 't1', pane: 'p1', space: 'sp1', space_name: 'alpha', status: 'blocked', pinned: true });
+  const a2 = makeAgent({ address: 't2', pane: 'p2', space: 'sp2', space_name: 'beta', status: 'working', pane_name: 'Review' });
+  const a3 = makeAgent({ address: 't3', pane: 'p3', space: 'sp2', space_name: 'beta', status: 'idle' });
+  // Cross-space helper: t2's parent is t1 (in sp1), while t2 itself lives in sp2.
+  const terminals = [
+    { address: 't2', parent: 't1', state: 'live', status: 'working', name: 'helper' },
+  ];
+
+  // Filtering to sp2 excludes pinned/blocked t1 and promotes t2 because its parent is not in sp2.
+  const sp2Priority = buildAgentModel({
+    agents: [a1, a2, a3],
+    terminals,
+    spaces,
+    spaceFilter: ['sp2'],
+    groupedBySpace: false,
+    idleOpen: true,
+    now,
+  });
+  assert.equal(sp2Priority.filterActive, true);
+  assert.equal(sp2Priority.totalCount, 3);
+  assert.equal(sp2Priority.visibleCount, 2);
+  assert.deepEqual(sp2Priority.orderedAddresses, ['t2', 't3']);
+
+  // Filtering to sp1 keeps t1 and preserves t2's metadata as a helper under t1.
+  const sp1Priority = buildAgentModel({
+    agents: [a1, a2, a3],
+    terminals,
+    spaces,
+    spaceFilter: ['sp1'],
+    groupedBySpace: false,
+    now,
+  });
+  assert.deepEqual(sp1Priority.orderedAddresses, ['t1']);
+  assert.equal(sp1Priority.sections[0].items[0].helpers[0].id, 't2');
+  assert.equal(sp1Priority.sections[0].items[0].helpers[0].label, 'Review');
+
+  // Rail syncs with the active filter.
+  const sp2Rail = buildAgentModel({
+    agents: [a1, a2, a3],
+    terminals,
+    spaces,
+    spaceFilter: ['sp2'],
+    rail: true,
+    now,
+  });
+  assert.deepEqual(sp2Rail.railItems.map(r => r.id), ['t2', 't3']);
+  assert.deepEqual(sp2Rail.orderedAddresses, ['t2', 't3']);
+
+  // Filtering to an empty workspace shows 0/3 cleanly.
+  const emptyFiltered = buildAgentModel({
+    agents: [a1, a2, a3],
+    spaces,
+    spaceFilter: ['sp3'],
+    now,
+  });
+  assert.equal(emptyFiltered.filterActive, true);
+  assert.equal(emptyFiltered.totalCount, 3);
+  assert.equal(emptyFiltered.visibleCount, 0);
+  assert.deepEqual(emptyFiltered.sections, []);
 });

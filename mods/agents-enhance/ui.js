@@ -100,23 +100,42 @@ function headingButton(t, id, iconEl, label, onClick, { active = false } = {}) {
     .child(iconEl);
 }
 
-function agentsHeading(t, model, grouped, spacesPanel, onToggleSpaces, onOpenSort) {
+function agentsHeading(t, model, grouped, spacesPanel, filterState, actions) {
   const spacesHidden = Boolean(spacesPanel?.hidden);
+  const filterActive = Boolean(filterState?.filterActive);
+  const countLabel = filterActive
+    ? `${model.visibleCount}/${model.totalCount}`
+    : model.totalCount > 0
+      ? String(model.totalCount)
+      : null;
   const title = h_flex()
     .gap(6)
     .items_center()
     .child('Agents')
-    .when(model.totalCount > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(model.totalCount))))
+    .when(Boolean(countLabel), el =>
+      el.child(div().text_color(filterActive ? t.accent : t.dim).opacity(filterActive ? 1 : 0.8).child(countLabel)),
+    )
     .when(model.blockedCount > 0, el =>
       el.child(div().text_color(t.blocked).child(`${model.blockedCount} ${model.blockedCount === 1 ? 'needs' : 'need'} you`)),
     );
+  const filterLabel = filterActive
+    ? `Filtered workspaces: ${filterState.selectedNames.join(', ')}`
+    : 'Filter by workspace';
+  const filterButton = headingButton(
+    t,
+    'agents-enhance-filter',
+    modIcon('filter', 14),
+    filterLabel,
+    actions.onOpenFilter,
+    { active: filterActive },
+  );
   const spacesButton = spacesPanel?.exists
     ? headingButton(
         t,
         'agents-enhance-toggle-spaces',
         modIcon(spacesHidden ? 'chevrons-down' : 'chevrons-up', 15),
         spacesHidden ? 'Show Spaces' : 'Hide Spaces',
-        onToggleSpaces,
+        actions.onToggleSpaces,
         { active: spacesHidden },
       )
     : null;
@@ -125,7 +144,7 @@ function agentsHeading(t, model, grouped, spacesPanel, onToggleSpaces, onOpenSor
     'agents-enhance-sort',
     chromeIcon(grouped ? 'layers' : 'clock', 15),
     `Sort agents: ${grouped ? 'Grouped by space' : 'Priority'}`,
-    onOpenSort,
+    actions.onOpenSort,
   );
   return h_flex()
     .h(30)
@@ -144,6 +163,7 @@ function agentsHeading(t, model, grouped, spacesPanel, onToggleSpaces, onOpenSor
         .gap(2)
         .flex_none()
         .items_center()
+        .child(filterButton)
         .when(Boolean(spacesButton), el => el.child(spacesButton))
         .child(sortButton),
     );
@@ -224,6 +244,23 @@ function pinOrDuration(t, agent, id, duration, isHovered, onTogglePin) {
     .child(chromeIcon(agent.pinned ? 'pin-off' : 'pin', 13));
 }
 
+function renameButton(t, pane, id, onRename) {
+  return div()
+    .id(`rename-${id}`)
+    .p(2)
+    .rounded(4)
+    .flex_none()
+    .text_color(t.dim)
+    .cursor_pointer()
+    .hover(s => s.bg(t.hover).text_color(t.foreground))
+    .tooltip('Rename pane')
+    .on_click((_e, cx) => {
+      cx.stop_propagation();
+      onRename(pane, cx);
+    })
+    .child(chromeIcon('square-pen', 12));
+}
+
 function agentRowSingle(t, item, rowContext, actions) {
   const {
     agent,
@@ -240,9 +277,10 @@ function agentRowSingle(t, item, rowContext, actions) {
     helpersTopStatus,
   } = item;
   const { monoFont, byPriority, hovered } = rowContext;
-  const { onHover, onFocus, onToggleHelpers, onTogglePin } = actions;
+  const { onHover, onFocus, onToggleHelpers, onTogglePin, onRename } = actions;
   const pic = appIcon(agent.program, 15, t);
   const isHovered = hovered === id;
+  const showRename = isHovered && Boolean(agent.pane) && Boolean(onRename);
   const toggleHelpers = (_e, cx) => {
     cx.stop_propagation();
     onToggleHelpers(id, !helpersFolded, cx);
@@ -293,6 +331,7 @@ function agentRowSingle(t, item, rowContext, actions) {
     .when(helpers.length > 0, el =>
       el.child(helperFoldButton(t, id, helpers.length, helpersFolded, helpersForced, helpersTopStatus, toggleHelpers)),
     )
+    .when(showRename, el => el.child(renameButton(t, agent.pane, id, onRename)))
     .child(pinOrDuration(t, agent, id, duration, isHovered, onTogglePin))
     .child(statusMark(t, agent.status, byPriority && !agent.pinned));
 }
@@ -313,10 +352,11 @@ function agentRowTwoLine(t, item, rowContext, actions) {
     helpersTopStatus,
   } = item;
   const { monoFont, byPriority, hovered } = rowContext;
-  const { onHover, onFocus, onToggleHelpers, onTogglePin } = actions;
+  const { onHover, onFocus, onToggleHelpers, onTogglePin, onRename } = actions;
   const pic = appIcon(agent.program, 19, t);
   const spaceColor = resolveSpaceColor(t, spaceColorToken);
   const isHovered = hovered === id;
+  const showRename = isHovered && Boolean(agent.pane) && Boolean(onRename);
   const toggleHelpers = (_e, cx) => {
     cx.stop_propagation();
     onToggleHelpers(id, !helpersFolded, cx);
@@ -367,7 +407,7 @@ function agentRowTwoLine(t, item, rowContext, actions) {
         .child(
           h_flex()
             .w_full()
-            .h(18)
+            .h(19)
             .gap(6)
             .items_center()
             .child(idBadge(id, t, monoFont, { focused: agent.focused, muted: idle, compact: true, borderless: true }))
@@ -377,12 +417,13 @@ function agentRowTwoLine(t, item, rowContext, actions) {
                   .flex_1()
                   .min_w(0)
                   .truncate()
-                  .text_size(12.5)
+                  .text_size(13.5)
                   .text_color(t.dim)
                   .child(subtitle),
               ),
             )
-            .when(!subtitle && helpers.length > 0, el => el.child(div().flex_1()))
+            .when(!subtitle && (showRename || helpers.length > 0), el => el.child(div().flex_1()))
+            .when(showRename, el => el.child(renameButton(t, agent.pane, id, onRename)))
             .when(helpers.length > 0, el =>
               el.child(helperFoldButton(t, id, helpers.length, helpersFolded, helpersForced, helpersTopStatus, toggleHelpers, true)),
             ),
@@ -396,12 +437,15 @@ function agentRow(t, item, rowContext, actions) {
     : agentRowSingle(t, item, rowContext, actions);
 }
 
-function helperRow(t, parentId, helper, rowContext, onOpenHelper) {
-  const { monoFont, byPriority } = rowContext;
+function helperRow(t, parentId, helper, rowContext, actions) {
+  const { monoFont, byPriority, hovered } = rowContext;
+  const { onHover, onOpenHelper, onRename } = actions;
   const pic = appIcon(helper.terminal.program, 15, t);
+  const hoverKey = `helper:${parentId}:${helper.id}`;
+  const showRename = hovered === hoverKey && Boolean(helper.pane) && Boolean(onRename);
   return h_flex()
     .id(`helper-${parentId}-${helper.id}`)
-    .h(27)
+    .h(28)
     .pl(byPriority ? 19 : 24)
     .pr(8)
     .rounded(7)
@@ -411,6 +455,7 @@ function helperRow(t, parentId, helper, rowContext, onOpenHelper) {
     .hover(s => s.bg(t.hover))
     .cursor_pointer()
     .tooltip(helper.tooltip)
+    .on_hover((over, cx) => onHover(hoverKey, over, cx))
     .on_click(() => onOpenHelper(helper))
     .children(
       helper.lines.map(line =>
@@ -440,10 +485,11 @@ function helperRow(t, parentId, helper, rowContext, onOpenHelper) {
         .min_w(0)
         .mr(4)
         .truncate()
-        .text_size(12.5)
+        .text_size(13.5)
         .text_color(helper.shown ? t.foreground : t.muted)
         .child(helper.label),
     )
+    .when(showRename, el => el.child(renameButton(t, helper.pane, `helper-${parentId}-${helper.id}`, onRename).mr(4)))
     .child(statusMark(t, helper.status, byPriority));
 }
 
@@ -504,8 +550,120 @@ function railRows(t, items, byPriority, onFocus) {
   return rows;
 }
 
+export function renderSpaceFilterMenu(t, filterState, actions, focusHandle = null) {
+  const { options, filterActive, selectedIds, activeSpaceId } = filterState;
+  const onlyCurrent = Boolean(activeSpaceId) && selectedIds.length === 1 && selectedIds[0] === activeSpaceId;
+
+  const quickButton = (id, label, active, onClick) =>
+    h_flex()
+      .id(id)
+      .h(21)
+      .px(6)
+      .rounded(5)
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .text_size(11.5)
+      .font_medium()
+      .cursor_pointer()
+      .when(active, el => el.bg(withAlpha(t.accent, '1e', t.hover)).text_color(t.accent))
+      .when(!active, el => el.text_color(t.dim))
+      .hover(s => s.bg(t.hover).text_color(t.foreground))
+      .on_click(onClick)
+      .child(label);
+
+  return v_flex()
+    .id('agents-enhance-filter-menu')
+    .when(Boolean(focusHandle), el => el.track_focus(focusHandle))
+    .size_full()
+    .min_h(0)
+    .p(5)
+    .bg(t.popover)
+    .text_size(12.8)
+    .on_key_down((event, cx) => {
+      if (event.key === 'escape') {
+        cx.stop_propagation();
+        actions.onClose();
+      }
+    })
+    .child(
+      h_flex()
+        .h(28)
+        .px(8)
+        .gap(4)
+        .flex_none()
+        .items_center()
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.dim).child('Filter workspaces'))
+        .when(Boolean(activeSpaceId), el =>
+          el.child(quickButton('filter-current', 'Current', onlyCurrent, () => actions.onSelectOnly(activeSpaceId))),
+        )
+        .child(quickButton('filter-all', 'All', !filterActive, () => actions.onClear())),
+    )
+    .child(div().h(1).mx(4).my(4).flex_none().bg(t.border))
+    .child(
+      v_flex()
+        .id('agents-enhance-filter-list')
+        .flex_1()
+        .min_h(0)
+        .overflow_y_scrollbar()
+        .mode('hover')
+        .when(options.length === 0, el =>
+          el.child(div().px(8).py(8).text_size(12).text_color(t.dim).child('No workspaces')),
+        )
+        .children(
+          options.map(option => {
+            const swatch = resolveSpaceColor(t, option.colorToken) ?? t.accent;
+            return h_flex()
+              .id(`filter-space-${option.id}`)
+              .h(30)
+              .px(8)
+              .gap(8)
+              .rounded(7)
+              .flex_none()
+              .items_center()
+              .cursor_pointer()
+              .hover(s => s.bg(t.hover))
+              .on_click(() => actions.onToggle(option.id))
+              .child(
+                div()
+                  .size(8)
+                  .rounded(3)
+                  .flex_none()
+                  .bg(swatch)
+                  .when(option.count === 0 && !option.selected, el => el.opacity(0.45)),
+              )
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_color(option.selected ? t.foreground : option.count > 0 ? t.foreground : t.dim)
+                  .when(option.selected, el => el.font_medium())
+                  .child(option.name),
+              )
+              .child(
+                div()
+                  .flex_none()
+                  .text_size(11.5)
+                  .text_color(t.dim)
+                  .when(option.count === 0, el => el.opacity(0.6))
+                  .child(String(option.count)),
+              )
+              .child(
+                h_flex()
+                  .w(14)
+                  .flex_none()
+                  .items_center()
+                  .justify_center()
+                  .when(option.selected, el => el.child(chromeIcon('check', 13).text_color(t.accent))),
+              );
+          }),
+        ),
+    );
+}
+
 export function renderAgentsPanel(t, model, view, actions) {
-  const { narrow, grouped, monoFont, hovered, spacesPanel } = view;
+  const { narrow, grouped, monoFont, hovered, spacesPanel, filterState } = view;
   const rowContext = { monoFont, byPriority: model.byPriority, hovered };
 
   const rows = narrow
@@ -516,7 +674,7 @@ export function renderAgentsPanel(t, model, view, actions) {
           agentRow(t, item, rowContext, actions),
           ...(item.helpersFolded
             ? []
-            : item.helpers.map(helper => helperRow(t, item.id, helper, rowContext, actions.onOpenHelper))),
+            : item.helpers.map(helper => helperRow(t, item.id, helper, rowContext, actions))),
         ]),
       ]);
 
@@ -527,7 +685,7 @@ export function renderAgentsPanel(t, model, view, actions) {
     .on_window_mouse_move((e, cx) => actions.onWindowMouseMove(e, cx))
     .on_window_mouse_up('left', (e, cx) => actions.onWindowMouseUp(e, cx))
     .when(!narrow, el =>
-      el.child(agentsHeading(t, model, grouped, spacesPanel, actions.onToggleSpaces, actions.onOpenSort)),
+      el.child(agentsHeading(t, model, grouped, spacesPanel, filterState, actions)),
     )
     .when(!narrow && model.totalCount === 0, el =>
       el.child(
@@ -538,6 +696,31 @@ export function renderAgentsPanel(t, model, view, actions) {
           .text_color(t.dim)
           .tooltip('Older versions and agents inside tmux may not report it.')
           .child('Agents show up here once they report their status.'),
+      ),
+    )
+    .when(!narrow && model.totalCount > 0 && model.filterActive && model.visibleCount === 0, el =>
+      el.child(
+        v_flex()
+          .px(16)
+          .py(10)
+          .gap(6)
+          .items_start()
+          .child(div().text_size(12.5).text_color(t.dim).child('No agents in selected workspaces.'))
+          .child(
+            div()
+              .id('agents-enhance-clear-filter')
+              .px(8)
+              .py(3)
+              .rounded(6)
+              .text_size(12)
+              .font_medium()
+              .text_color(t.accent)
+              .bg(withAlpha(t.accent, '18', t.hover))
+              .hover(s => s.bg(withAlpha(t.accent, '28', t.hover)))
+              .cursor_pointer()
+              .on_click(actions.onClearFilter)
+              .child('Show all'),
+          ),
       ),
     )
     .child(

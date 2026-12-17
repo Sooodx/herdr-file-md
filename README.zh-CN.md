@@ -38,8 +38,8 @@
 
 - **增强 Agents 面板（`mods/agents-enhance`）**
   - 独立 Mod，仅替换侧边栏 `agents` 区块；`spaces`、顶栏、底栏继续沿用 Herdr 原生 `sheet-side`，后续 Herdr 升级 Spaces/Worktree/Machines 时可自动同步。
-  - **双行优先级视图与项目色联动**：按优先级（Priority）排序时采用紧凑双行样式——第一行以与 Spaces 列表同色系（`shared("space.colors")`）的醒目彩字展示项目名及右侧时长/置顶/状态，第二行展示轻量无边框等宽 **Agent ID** 标签（如 `t4`、`t1y`、`vps/t7`）、Tab/实时副标题（缺省回退程序名）与子 Agent 折叠按钮；按 Space 分组时分组头带项目色块提亮并保持紧凑单行；子 Agent（helper）行保持单行树状连线与等宽 ID。
-  - **一键收起 / 展开 Spaces**：在 `Agents` 标题栏排序按钮旁新增开关按钮，直接调用原生 `layout.toggle { id: "spaces" }` 彻底隐藏或恢复原高度的 `Spaces` 区域，让 `Agents` 吃满整条侧边栏高度，零侵入 `sheet-side` 与布局文件。
+  - **双行优先级视图、项目色联动与原生 `pane.rename` 重命名**：按优先级（Priority）排序时采用紧凑双行样式——第一行以与 Spaces 列表同色系（`shared("space.colors")`）的醒目彩字展示项目名及右侧时长/置顶/状态，第二行展示轻量无边框等宽 **Agent ID** 标签（如 `t4`、`t1y`、`vps/t7`）、优先显示的自定义 `pane_name`（未设置时回退 Tab/实时标题与程序名）及子 Agent 折叠按钮；悬停任意主 Agent 或已拥有 Pane 的子 Agent 均会出现编辑图标，点击直接唤起 Herdr 原生 `pane.rename` 弹窗（清空即恢复自动命名）。按 Space 分组时分组头带项目色块提亮并保持紧凑单行；子 Agent（helper）行保持单行树状连线与等宽 ID。
+  - **Workspace 多选过滤与一键收起 Spaces**：在 `Agents` 标题栏新增 **Workspace 过滤弹窗**（支持多选、`Current`/`All` 快捷切换、`可见数/总数` 计数提示、`shared("agents.spaceFilter")` 跨重启记忆与已关闭空间自动清理，并同步作用于极窄栏与 `setAgentOrder` 快捷键切换），以及调用原生 `layout.toggle { id: "spaces" }` 一键隐藏/恢复 `Spaces` 区域的开关按钮，零侵入 `sheet-side` 与布局文件。
   - 完整保留原生 `sheet-side` 全部行为：支持按优先级 / 按 Space 分组排序（复用原生排序菜单）、置顶、子 Agent 树形折叠与阻塞强制展开、`Idle` 折叠态持久化、窄轨展开（拖窄低于 `160px` 松手自动吸合到极窄宽度，补齐顶边距并区分活跃/空闲分组）、`setAgentOrder` 快捷键导航，以及防远端时钟偏差的时长追踪。
 
 ## 安装使用
